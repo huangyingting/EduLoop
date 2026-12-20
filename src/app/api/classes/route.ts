@@ -34,6 +34,7 @@ async function postClass(request: Request) {
   const limited = await enforceRateLimit(request, "classes-create", { identity: teacher.id, identityLimit: 20 }, 60 * 60_000);
   if (limited) return limited;
   const outcome = await createClassroom(teacher, parsed.data.name);
+  if (outcome.status === "CONFLICT") return apiMessageError("securityChanged", 409, "CONFLICT");
   if (outcome.status === "LIMIT_REACHED") return apiMessageError("classLimit", 409, "CONFLICT");
   return NextResponse.json(outcome.classroom, { status: 201 });
 }

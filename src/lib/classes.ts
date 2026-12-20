@@ -12,6 +12,7 @@ import {
 import { ASSIGNMENT_KIND, CONTEST_SESSION_STATUS, type AssignmentKind } from "@/lib/domain-constants";
 import { prisma } from "@/lib/prisma";
 import { parseQuestionFilters, questionWhere } from "@/lib/question-filters";
+import { claimAuthenticatedSecurityState } from "@/lib/security-state";
 
 // Teachers create classes; learners (or a guardian on behalf of a child
 // profile) join with a code. A teacher sees each member's display name and
@@ -22,10 +23,11 @@ const JOIN_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 export const MAX_CLASSROOM_MEMBERS = 200;
 export const MAX_TEACHER_CLASSROOMS = 50;
 export const MAX_CLASSROOM_ASSIGNMENTS = 100;
-// Class topic results appear only once they rest on enough attempts.
+// Class topic results need both a minimum sample and multiple learners.
 export const MIN_TOPIC_ATTEMPTS = 10;
+export const MIN_TOPIC_LEARNERS = 3;
 
-type Teacher = { id: string; organizationId: string | null };
+type Teacher = { id: string; organizationId: string | null; sessionVersion: number; role: string };
 
 export function generateJoinCode() {
   return Array.from({ length: 8 }, () => JOIN_CODE_ALPHABET[randomInt(JOIN_CODE_ALPHABET.length)]).join("");
@@ -138,26 +140,46 @@ export async function teacherClassrooms(teacherId: string) {
 }
 
 export async function createClassroom(teacher: Teacher, name: string) {
-  const owned = await prisma.classroom.count({ where: { teacherUserId: teacher.id, archivedAt: null } });
-  if (owned >= MAX_TEACHER_CLASSROOMS) return { status: "LIMIT_REACHED" as const };
-  const row = await withUniqueJoinCode((joinCode) => prisma.classroom.create({
-    data: { name, joinCode, teacherUserId: teacher.id, organizationId: teacher.organizationId },
-    select: summarySelect,
+  return withUniqueJoinCode((joinCode) => prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: teacher.id, sessionVersion: teacher.sessionVersion, role: teacher.role });
+    if (!claimed) return { status: "CONFLICT" as const };
+    const owned = await transaction.classroom.count({ where: { teacherUserId: teacher.id, archivedAt: null } });
+    if (owned >= MAX_TEACHER_CLASSROOMS) return { status: "LIMIT_REACHED" as const };
+    const row = await transaction.classroom.create({
+      data: { name, joinCode, teacherUserId: teacher.id, organizationId: teacher.organizationId },
+      select: summarySelect,
+    });
+    return { status: "CREATED" as const, classroom: summary(row) };
   }));
-  return { status: "CREATED" as const, classroom: summary(row) };
 }
 
-export async function updateClassroom(teacherId: string, classroomId: string, change: { archived: boolean } | { rotateJoinCode: true }) {
-  const owned = await prisma.classroom.findFirst({ where: { id: classroomId, teacherUserId: teacherId }, select: { id: true } });
-  if (!owned) return null;
-  const row = "archived" in change
-    ? await prisma.classroom.update({ where: { id: classroomId }, data: { archivedAt: change.archived ? new Date() : null }, select: summarySelect })
-    : await withUniqueJoinCode((joinCode) => prisma.classroom.update({ where: { id: classroomId }, data: { joinCode }, select: summarySelect }));
-  return summary(row);
+export async function updateClassroom(teacher: Teacher, classroomId: string, change: { archived: boolean } | { rotateJoinCode: true }) {
+  const update = (joinCode?: string) => prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: teacher.id, sessionVersion: teacher.sessionVersion, role: teacher.role });
+    if (!claimed) return { status: "CONFLICT" as const };
+    const owned = await transaction.classroom.findFirst({ where: { id: classroomId, teacherUserId: teacher.id }, select: { archivedAt: true } });
+    if (!owned) return { status: "NOT_FOUND" as const };
+    if ("archived" in change && !change.archived && owned.archivedAt) {
+      const active = await transaction.classroom.count({ where: { teacherUserId: teacher.id, archivedAt: null } });
+      if (active >= MAX_TEACHER_CLASSROOMS) return { status: "LIMIT_REACHED" as const };
+    }
+    const row = await transaction.classroom.update({
+      where: { id: classroomId },
+      data: "archived" in change ? { archivedAt: change.archived ? new Date() : null } : { joinCode },
+      select: summarySelect,
+    });
+    return { status: "UPDATED" as const, classroom: summary(row) };
+  });
+  return "archived" in change ? update() : withUniqueJoinCode(update);
 }
 
 export async function joinClassroom(learnerId: string, code: string) {
   return prisma.$transaction(async (transaction) => {
+    const locked = await transaction.classroom.updateMany({
+      where: { joinCode: code, archivedAt: null },
+      data: { joinCode: code },
+    });
+    if (!locked.count) return { status: "NOT_FOUND" as const };
     const classroom = await transaction.classroom.findUnique({ where: { joinCode: code }, select: { id: true, name: true, archivedAt: true, _count: { select: { members: true } } } });
     if (!classroom || classroom.archivedAt) return { status: "NOT_FOUND" as const };
     const existing = await transaction.classroomMember.findUnique({ where: { classroomId_learnerId: { classroomId: classroom.id, learnerId } } });
@@ -173,41 +195,54 @@ export async function leaveClassroom(learnerId: string, classroomId: string) {
   return removed.count > 0;
 }
 
-export async function removeClassroomMember(teacherId: string, classroomId: string, learnerId: string) {
-  const removed = await prisma.classroomMember.deleteMany({ where: { classroomId, learnerId, classroom: { teacherUserId: teacherId } } });
-  return removed.count > 0;
+export async function removeClassroomMember(teacher: Teacher, classroomId: string, learnerId: string) {
+  return prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: teacher.id, sessionVersion: teacher.sessionVersion, role: teacher.role });
+    if (!claimed) return "CONFLICT" as const;
+    const removed = await transaction.classroomMember.deleteMany({ where: { classroomId, learnerId, classroom: { teacherUserId: teacher.id } } });
+    return removed.count ? "REMOVED" as const : "NOT_FOUND" as const;
+  });
 }
 
-export async function createAssignment(teacherId: string, classroomId: string, input: CreateAssignmentRequest) {
-  const classroom = await prisma.classroom.findFirst({
-    where: { id: classroomId, teacherUserId: teacherId },
-    select: { id: true, _count: { select: { assignments: true } } },
+export async function createAssignment(teacher: Teacher, classroomId: string, input: CreateAssignmentRequest) {
+  return prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: teacher.id, sessionVersion: teacher.sessionVersion, role: teacher.role });
+    if (!claimed) return { status: "CONFLICT" as const };
+    const locked = await transaction.classroom.updateMany({
+      where: { id: classroomId, teacherUserId: teacher.id },
+      data: { id: classroomId },
+    });
+    if (!locked.count) return { status: "NOT_FOUND" as const };
+    const count = await transaction.assignment.count({ where: { classroomId } });
+    if (count >= MAX_CLASSROOM_ASSIGNMENTS) return { status: "LIMIT_REACHED" as const };
+    if (input.kind === ASSIGNMENT_KIND.CONTEST) {
+      const paper = await transaction.contestPaper.findUnique({ where: { key: input.paperKey }, select: { key: true } });
+      if (!paper) return { status: "INVALID_PAPER" as const };
+    } else if (!practiceWhere(input.filters)) {
+      return { status: "INVALID_FILTERS" as const };
+    }
+    const row = await transaction.assignment.create({
+      data: {
+        classroomId,
+        title: input.title,
+        kind: input.kind,
+        filters: input.kind === ASSIGNMENT_KIND.PRACTICE ? JSON.stringify(input.filters) : "{}",
+        questionGoal: input.kind === ASSIGNMENT_KIND.PRACTICE ? input.questionGoal : 1,
+        paperKey: input.kind === ASSIGNMENT_KIND.CONTEST ? input.paperKey : null,
+        dueAt: input.dueAt ? new Date(input.dueAt) : null,
+      },
+    });
+    return { status: "CREATED" as const, assignment: assignmentView(row) };
   });
-  if (!classroom) return { status: "NOT_FOUND" as const };
-  if (classroom._count.assignments >= MAX_CLASSROOM_ASSIGNMENTS) return { status: "LIMIT_REACHED" as const };
-  if (input.kind === ASSIGNMENT_KIND.CONTEST) {
-    const paper = await prisma.contestPaper.findUnique({ where: { key: input.paperKey }, select: { key: true } });
-    if (!paper) return { status: "INVALID_PAPER" as const };
-  } else if (!practiceWhere(input.filters)) {
-    return { status: "INVALID_FILTERS" as const };
-  }
-  const row = await prisma.assignment.create({
-    data: {
-      classroomId,
-      title: input.title,
-      kind: input.kind,
-      filters: input.kind === ASSIGNMENT_KIND.PRACTICE ? JSON.stringify(input.filters) : "{}",
-      questionGoal: input.kind === ASSIGNMENT_KIND.PRACTICE ? input.questionGoal : 1,
-      paperKey: input.kind === ASSIGNMENT_KIND.CONTEST ? input.paperKey : null,
-      dueAt: input.dueAt ? new Date(input.dueAt) : null,
-    },
-  });
-  return { status: "CREATED" as const, assignment: assignmentView(row) };
 }
 
-export async function deleteAssignment(teacherId: string, classroomId: string, assignmentId: string) {
-  const removed = await prisma.assignment.deleteMany({ where: { id: assignmentId, classroomId, classroom: { teacherUserId: teacherId } } });
-  return removed.count > 0;
+export async function deleteAssignment(teacher: Teacher, classroomId: string, assignmentId: string) {
+  return prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: teacher.id, sessionVersion: teacher.sessionVersion, role: teacher.role });
+    if (!claimed) return "CONFLICT" as const;
+    const removed = await transaction.assignment.deleteMany({ where: { id: assignmentId, classroomId, classroom: { teacherUserId: teacher.id } } });
+    return removed.count ? "REMOVED" as const : "NOT_FOUND" as const;
+  });
 }
 
 export async function classroomDashboard(teacherId: string, classroomId: string): Promise<ClassroomDashboard | null> {
@@ -225,17 +260,26 @@ export async function classroomDashboard(teacherId: string, classroomId: string)
   for (const assignment of classroom.assignments) progressByAssignment.set(assignment.id, await assignmentProgress(assignment, learnerIds));
 
   const topicStats = learnerIds.length ? await prisma.learnerTopicStat.groupBy({
-    by: ["tagId"],
+    by: ["tagId", "learnerId"],
     where: { learnerId: { in: learnerIds } },
     _sum: { attempts: true, correct: true },
   }) : [];
-  const eligible = topicStats.filter((row) => (row._sum.attempts ?? 0) >= MIN_TOPIC_ATTEMPTS);
+  const grouped = new Map<string, { tagId: string; attempts: number; correct: number; learners: number }>();
+  for (const row of topicStats) {
+    const attempts = row._sum.attempts ?? 0;
+    if (!attempts) continue;
+    const total = grouped.get(row.tagId) ?? { tagId: row.tagId, attempts: 0, correct: 0, learners: 0 };
+    total.attempts += attempts;
+    total.correct += row._sum.correct ?? 0;
+    total.learners += 1;
+    grouped.set(row.tagId, total);
+  }
+  const eligible = [...grouped.values()].filter((row) => row.attempts >= MIN_TOPIC_ATTEMPTS && row.learners >= MIN_TOPIC_LEARNERS);
   const tags = eligible.length ? await prisma.tag.findMany({ where: { id: { in: eligible.map(({ tagId }) => tagId) } }, select: { id: true, label: true } }) : [];
   const tagLabels = new Map(tags.map((tag) => [tag.id, tag.label]));
   const topics = eligible
     .map((row) => {
-      const attempts = row._sum.attempts ?? 0;
-      return { label: tagLabels.get(row.tagId) ?? "", attempts, accuracy: Math.round(((row._sum.correct ?? 0) / attempts) * 100) };
+      return { label: tagLabels.get(row.tagId) ?? "", attempts: row.attempts, accuracy: Math.round((row.correct / row.attempts) * 100) };
     })
     .filter(({ label }) => label)
     .sort((left, right) => left.accuracy - right.accuracy || right.attempts - left.attempts)

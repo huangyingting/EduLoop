@@ -870,7 +870,7 @@ export const en: Messages = {
     completed: "{count} / {total} done",
     topicsTitle: "Class topic results",
     topicsNote: "Only topics with at least 10 answers across the class appear, never individual results.",
-    topicsEmpty: "Not enough answers yet to summarize.",
+    topicsEmpty: "Each topic needs at least 10 answers from 3 learners to summarize.",
     topicStats: "{accuracy}% · {count} {count|answer|answers}",
     back: "Back to classes",
   },

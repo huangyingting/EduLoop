@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { apiError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
+import { apiError, apiMessageError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { contentOperatorForRequest } from "@/lib/content-operator";
 import { HINT_STATUS } from "@/lib/domain-constants";
@@ -28,8 +28,9 @@ async function postHint(request: Request) {
   if (!parsed.success) return apiError("Invalid hint", 400, "INVALID_REQUEST");
   const limited = await enforceRateLimit(request, "studio-hints", { identity: operator.user.id, identityLimit: 60 }, 10 * 60_000);
   if (limited) return limited;
-  const hint = await addCuratedHint(parsed.data.questionId, parsed.data.content, parsed.data.position);
-  return hint ? NextResponse.json(hint, { status: 201 }) : apiError("Question not found", 404, "NOT_FOUND");
+  const outcome = await addCuratedHint(operator.user, parsed.data.questionId, parsed.data.content, parsed.data.position);
+  if (outcome.status === "SECURITY_CONFLICT") return apiMessageError("operatorSecurityChanged", 409, "CONFLICT");
+  return outcome.status === "CREATED" ? NextResponse.json(outcome.hint, { status: 201 }) : apiError("Question not found", 404, "NOT_FOUND");
 }
 
 async function patchHint(request: Request) {
@@ -42,9 +43,9 @@ async function patchHint(request: Request) {
   if (!parsed.success) return apiError("Invalid hint review", 400, "INVALID_REQUEST");
   const limited = await enforceRateLimit(request, "studio-hints", { identity: operator.user.id, identityLimit: 60 }, 10 * 60_000);
   if (limited) return limited;
-  return await setHintStatus(parsed.data.hintId, parsed.data.reviewStatus)
-    ? NextResponse.json({ updated: true })
-    : apiError("Hint not found", 404, "NOT_FOUND");
+  const outcome = await setHintStatus(operator.user, parsed.data.hintId, parsed.data.reviewStatus);
+  if (outcome === "SECURITY_CONFLICT") return apiMessageError("operatorSecurityChanged", 409, "CONFLICT");
+  return outcome === "UPDATED" ? NextResponse.json({ updated: true }) : apiError("Hint not found", 404, "NOT_FOUND");
 }
 
 export const POST = apiHandler("POST /api/studio/hints", postHint);

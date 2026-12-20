@@ -6,7 +6,7 @@ import { DELETE as removeChild, GET as getFamily, POST as addChild } from "@/app
 import { DELETE as deleteLearningData } from "@/app/api/learner/route";
 import { GET as exportAccount } from "@/app/api/learner/export/route";
 import { GET as getProgress } from "@/app/api/learner/progress/route";
-import { ACTIVE_LEARNER_COOKIE } from "@/lib/family";
+import { ACTIVE_LEARNER_COOKIE, createChildProfile, MAX_CHILD_PROFILES } from "@/lib/family";
 import { prisma } from "@/lib/prisma";
 import {
   authCookie,
@@ -21,6 +21,7 @@ import {
 const prefix = "family-flow";
 const guardianId = `${prefix}-guardian`;
 const otherId = `${prefix}-other`;
+const concurrentGuardianId = `${prefix}-concurrent-guardian`;
 let catalog: CatalogFixture;
 let questionId = "";
 
@@ -37,10 +38,11 @@ beforeAll(async () => {
   questionId = (await createChoiceQuestion(catalog, `${prefix}-question`)).id;
   await createConsentingUser(guardianId);
   await createConsentingUser(otherId);
+  await createConsentingUser(concurrentGuardianId);
 });
 
 afterAll(async () => {
-  await prisma.user.deleteMany({ where: { id: { in: [guardianId, otherId] } } });
+  await prisma.user.deleteMany({ where: { id: { in: [guardianId, otherId, concurrentGuardianId] } } });
   await catalog.cleanup();
   await prisma.rateLimitBucket.deleteMany();
   await prisma.$disconnect();
@@ -48,6 +50,23 @@ afterAll(async () => {
 
 describe("guardian-managed child profiles", () => {
   let childId = "";
+
+  it("serializes concurrent child creation at the guardian limit and rejects revoked sessions", async () => {
+    await prisma.learnerProfile.createMany({
+      data: Array.from({ length: MAX_CHILD_PROFILES - 1 }, (_, index) => ({
+        guardianUserId: concurrentGuardianId,
+        displayName: `Child ${index}`,
+      })),
+    });
+    const guardian = { id: concurrentGuardianId, displayName: null, sessionVersion: 0 };
+    const input = { displayName: "Final child", knowledgeBandId: null };
+    const outcomes = await Promise.all(Array.from({ length: 3 }, () => createChildProfile(guardian, input)));
+    expect(outcomes.filter(({ status }) => status === "CREATED")).toHaveLength(1);
+    expect(outcomes.filter(({ status }) => status === "LIMIT_REACHED")).toHaveLength(2);
+    expect(await prisma.learnerProfile.count({ where: { guardianUserId: concurrentGuardianId } })).toBe(MAX_CHILD_PROFILES);
+    await prisma.user.update({ where: { id: concurrentGuardianId }, data: { sessionVersion: { increment: 1 } } });
+    expect(await createChildProfile(guardian, input)).toEqual({ status: "CONFLICT" });
+  });
 
   it("creates a child profile only with a guardian attestation and records that consent", async () => {
     const cookie = await authCookie(guardianId);

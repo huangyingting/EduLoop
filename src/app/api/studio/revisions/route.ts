@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { apiError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
+import { apiError, apiMessageError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { contentOperatorForRequest } from "@/lib/content-operator";
 import { createRevision, reviewRevision } from "@/lib/studio/revisions";
@@ -34,9 +34,11 @@ async function postRevision(request: Request) {
   if (!parsed.success) return apiError("Invalid revision", 400, "INVALID_REQUEST", z.flattenError(parsed.error));
   const limited = await enforceRateLimit(request, "studio-revisions", { identity: operator.user.id, identityLimit: 60 }, 10 * 60_000);
   if (limited) return limited;
-  const outcome = await createRevision(parsed.data, operator.user.id);
+  const outcome = await createRevision(parsed.data, operator.user);
+  if (outcome.status === "SECURITY_CONFLICT") return apiMessageError("operatorSecurityChanged", 409, "CONFLICT");
   if (outcome.status === "NOT_FOUND") return apiError("Question not found", 404, "NOT_FOUND");
   if (outcome.status === "INVALID_ANSWER_KEY") return apiError("The answer key must use existing option labels", 400, "INVALID_REQUEST");
+  if (outcome.status === "INVALID_TOPICS") return apiError("Revision topics must be unique.", 400, "INVALID_REQUEST");
   return NextResponse.json({ id: outcome.revision.id, status: outcome.revision.status }, { status: 201 });
 }
 
@@ -55,6 +57,7 @@ async function patchRevision(request: Request) {
   if (outcome.status === "SECURITY_CONFLICT") return apiError("Your session changed; sign in again.", 409, "CONFLICT");
   if (outcome.status === "STATE_CONFLICT") return apiError("The revision was already reviewed.", 409, "CONFLICT");
   if (outcome.status === "SECOND_APPROVER_REQUIRED") return apiError("Another editor must approve an answer-key change.", 409, "CONFLICT", { reason: "SECOND_APPROVER_REQUIRED" });
+  if (outcome.status === "INVALID_TOPICS") return apiError("Revision topics are invalid or no longer available.", 400, "INVALID_REQUEST");
   return NextResponse.json(outcome);
 }
 

@@ -5,6 +5,42 @@ import { nextReviewState } from "@/lib/practice/review-scheduler";
 
 export type RegradeSummary = { checked: number; nowCorrect: number; nowIncorrect: number; learners: number };
 
+export async function reconcileQuestionTopicStats(
+  transaction: Prisma.TransactionClient,
+  questionId: string,
+  subjectId: string,
+  tagIds: string[],
+) {
+  if (!tagIds.length) return;
+  const learners = await transaction.practiceAttempt.findMany({
+    where: { questionId, isCorrect: { not: null } },
+    distinct: ["learnerId"],
+    select: { learnerId: true },
+  });
+  for (const { learnerId } of learners) {
+    for (const tagId of tagIds) {
+      const groups = await transaction.practiceAttempt.groupBy({
+        by: ["isCorrect"],
+        where: { learnerId, isCorrect: { not: null }, question: { subjectId, tags: { some: { tagId } } } },
+        _count: { _all: true },
+        _max: { createdAt: true },
+      });
+      const attempts = groups.reduce((sum, group) => sum + group._count._all, 0);
+      if (!attempts) {
+        await transaction.learnerTopicStat.deleteMany({ where: { learnerId, subjectId, tagId } });
+        continue;
+      }
+      const correct = groups.find((group) => group.isCorrect === true)?._count._all ?? 0;
+      const lastAttemptAt = new Date(Math.max(...groups.map((group) => group._max.createdAt!.getTime())));
+      await transaction.learnerTopicStat.upsert({
+        where: { learnerId_subjectId_tagId: { learnerId, subjectId, tagId } },
+        create: { learnerId, subjectId, tagId, attempts, correct, lastAttemptAt },
+        update: { attempts, correct, lastAttemptAt },
+      });
+    }
+  }
+}
+
 function sameLabels(response: string, correctLabels: string[]) {
   let labels: unknown;
   try {

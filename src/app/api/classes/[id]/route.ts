@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { apiError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
+import { apiError, apiMessageError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { classroomDashboard, updateClassroom } from "@/lib/classes";
 import { CLASS_ID, teacherForRequest } from "@/lib/classes-api";
@@ -29,8 +29,10 @@ async function patchClass(request: Request, context: Context) {
   if (!parsed.success || !CLASS_ID.test(id)) return apiError("Invalid class update", 400, "INVALID_REQUEST");
   const limited = await enforceRateLimit(request, "classes-update", { identity: teacher.id, identityLimit: 30 }, 15 * 60_000);
   if (limited) return limited;
-  const classroom = await updateClassroom(teacher.id, id, parsed.data);
-  return classroom ? NextResponse.json(classroom) : apiError("Class not found", 404, "NOT_FOUND");
+  const outcome = await updateClassroom(teacher, id, parsed.data);
+  if (outcome.status === "CONFLICT") return apiMessageError("securityChanged", 409, "CONFLICT");
+  if (outcome.status === "LIMIT_REACHED") return apiMessageError("classLimit", 409, "CONFLICT");
+  return outcome.status === "UPDATED" ? NextResponse.json(outcome.classroom) : apiError("Class not found", 404, "NOT_FOUND");
 }
 
 export const GET = apiHandler<Request, Context>("GET /api/classes/[id]", getClass);

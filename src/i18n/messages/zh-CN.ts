@@ -872,7 +872,7 @@ export const zhCN = {
     completed: "{count} / {total} 人完成",
     topicsTitle: "全班知识主题表现",
     topicsNote: "只显示全班累计至少 10 次作答的主题，不显示个人明细。",
-    topicsEmpty: "作答还不够多，暂时无法汇总。",
+    topicsEmpty: "每个主题需要至少 3 位学习者的 10 次作答才能汇总。",
     topicStats: "{accuracy}% · {count} 次",
     back: "返回班级列表",
   },

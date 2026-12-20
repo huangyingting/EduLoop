@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { POST as createAttempt } from "@/app/api/attempts/route";
 import { POST as createAssignment } from "@/app/api/classes/[id]/assignments/route";
 import { DELETE as removeMember } from "@/app/api/classes/[id]/members/route";
@@ -16,6 +16,7 @@ const teacherId = `${prefix}-teacher`;
 const studentId = `${prefix}-student`;
 const otherTeacherId = `${prefix}-other-teacher`;
 const staleId = `${prefix}-stale`;
+const retentionRaceIds = [`${prefix}-active-race`, `${prefix}-guardian-race`, `${prefix}-stale-race`];
 const tenant = "11111111-2222-4333-8444-555555555555";
 let catalog: CatalogFixture;
 let classroomId = "";
@@ -39,8 +40,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await prisma.user.deleteMany({ where: { id: { in: [teacherId, studentId, otherTeacherId, staleId] } } });
-  await prisma.organization.deleteMany({ where: { slug: prefix } });
+  await prisma.user.deleteMany({ where: { id: { in: [teacherId, studentId, otherTeacherId, staleId, ...retentionRaceIds] } } });
+  await prisma.organization.deleteMany({ where: { slug: { in: [prefix, `${prefix}-retention-race`] } } });
   await catalog.cleanup();
   await prisma.rateLimitBucket.deleteMany();
   await prisma.$disconnect();
@@ -108,9 +109,74 @@ describe("classes and assignments", () => {
     expect((await removeMember(jsonRequest(`http://localhost/api/classes/${classroomId}/members`, "DELETE", { learnerId: learner.id }, teacherCookie), context(classroomId))).status).toBe(200);
     expect((await leaveClass(jsonRequest("http://localhost/api/classes/join", "DELETE", { classroomId }, await authCookie(studentId)))).status).toBe(404);
   });
+
+  it("only exposes topic aggregates backed by several distinct learners", async () => {
+    const tag = await prisma.tag.create({ data: { slug: `${prefix}-privacy-topic`, label: "Private topic", dimensionId: catalog.topicDimensionId } });
+    const otherSubject = await prisma.subject.create({ data: { slug: `${prefix}-privacy-subject`, name: "Privacy subject", icon: "∑", color: "#6c5ce7" } });
+    const classroom = await prisma.classroom.create({ data: { teacherUserId: teacherId, name: "Privacy", joinCode: "PRIV1234" } });
+    const first = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: studentId } });
+    const second = await prisma.learnerProfile.create({ data: { guardianUserId: studentId, displayName: "Second" } });
+    const third = await prisma.learnerProfile.create({ data: { guardianUserId: studentId, displayName: "Third" } });
+    const cookie = await authCookie(teacherId);
+    try {
+      await prisma.classroomMember.createMany({ data: [first, second, third].map(({ id }) => ({ classroomId: classroom.id, learnerId: id })) });
+      await prisma.learnerTopicStat.createMany({ data: [
+        { learnerId: first.id, subjectId: catalog.subjectId, tagId: tag.id, attempts: 10, correct: 8, lastAttemptAt: new Date() },
+        { learnerId: first.id, subjectId: otherSubject.id, tagId: tag.id, attempts: 2, correct: 1, lastAttemptAt: new Date() },
+      ] });
+      const dashboard = async () => (await getDashboard(get(`http://localhost/api/classes/${classroom.id}`, cookie), context(classroom.id))).json();
+      expect((await dashboard()).topics).toEqual([]);
+      await prisma.learnerTopicStat.create({ data: { learnerId: second.id, subjectId: catalog.subjectId, tagId: tag.id, attempts: 1, correct: 0, lastAttemptAt: new Date() } });
+      expect((await dashboard()).topics).toEqual([]);
+      await prisma.learnerTopicStat.create({ data: { learnerId: third.id, subjectId: catalog.subjectId, tagId: tag.id, attempts: 1, correct: 1, lastAttemptAt: new Date() } });
+      expect((await dashboard()).topics).toEqual([{ label: "Private topic", attempts: 14, accuracy: 71 }]);
+    } finally {
+      await prisma.classroom.delete({ where: { id: classroom.id } });
+      await prisma.learnerTopicStat.deleteMany({ where: { tagId: tag.id } });
+      await prisma.tag.delete({ where: { id: tag.id } });
+      await prisma.subject.delete({ where: { id: otherSubject.id } });
+      await prisma.learnerProfile.deleteMany({ where: { id: { in: [second.id, third.id] } } });
+    }
+  });
 });
 
 describe("organizations", () => {
+  it("rechecks activity and managed children before deleting retention candidates", async () => {
+    const organization = await prisma.organization.create({
+      data: { slug: `${prefix}-retention-race`, name: "Retention race", retentionDays: 90 },
+    });
+    const now = new Date();
+    const old = new Date(now.getTime() - 200 * 24 * 60 * 60_000);
+    for (const id of retentionRaceIds) {
+      await prisma.user.create({ data: {
+        id, email: `${id}@example.com`, organizationId: organization.id, createdAt: old,
+        learner: { create: { lastActiveOn: "2020-01-01" } },
+      } });
+      await prisma.$executeRaw`UPDATE "User" SET "updatedAt" = ${old} WHERE "id" = ${id}`;
+      await prisma.$executeRaw`UPDATE "LearnerProfile" SET "updatedAt" = ${old} WHERE "userId" = ${id}`;
+    }
+
+    const original = prisma.user.findMany.bind(prisma.user) as unknown as (args: unknown) => Promise<unknown>;
+    const lookup = vi.spyOn(prisma.user, "findMany");
+    const controllable = lookup as unknown as {
+      mockImplementationOnce: (implementation: (args: unknown) => Promise<unknown>) => void;
+    };
+    controllable.mockImplementationOnce(async (args) => {
+      const candidates = await original(args);
+      await prisma.learnerProfile.update({ where: { userId: retentionRaceIds[0] }, data: { lastActiveOn: now.toISOString().slice(0, 10) } });
+      await prisma.learnerProfile.create({ data: { guardianUserId: retentionRaceIds[1], displayName: "Child" } });
+      return candidates;
+    });
+    try {
+      const deleted = await cleanupOrganizationRetention(now);
+      expect(deleted[`${prefix}-retention-race`]).toBe(1);
+      expect(await prisma.user.count({ where: { id: { in: retentionRaceIds } } })).toBe(2);
+      expect(await prisma.learnerProfile.count({ where: { guardianUserId: retentionRaceIds[1] } })).toBe(1);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it("joins accounts through verified institutional claims and applies retention", async () => {
     const organization = await prisma.organization.create({ data: { slug: prefix, name: "Classroom School", entraTenantId: tenant, retentionDays: 90, domains: { create: { domain: "classroom-school.example" } } } });
     expect(await assignOrganizationOnSignIn(studentId, "google", { email_verified: true, hd: "classroom-school.example" }, `${studentId}@example.com`)).toBeNull();

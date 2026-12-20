@@ -2,6 +2,8 @@ import type { Prisma } from "@prisma/client";
 
 type Transaction = Prisma.TransactionClient;
 
+export type SecurityActor = { id: string; sessionVersion: number; role: string };
+
 export async function claimAuthenticatedSecurityState(
   transaction: Transaction,
   snapshot: { userId: string; sessionVersion: number; role?: string },

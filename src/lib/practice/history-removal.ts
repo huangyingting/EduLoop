@@ -1,12 +1,14 @@
 import { Prisma } from "@prisma/client";
+import { CONTEST_RULES, type ContestSlot } from "@/lib/contest-papers";
 import { calendarDay, effectiveTimeZone } from "@/lib/dates";
+import { CONTEST_SESSION_STATUS } from "@/lib/domain-constants";
 import { topicTagSelect } from "./learner-stats";
 import { levelForXp } from "./rewards";
 
 type Counter = { attempts: number; correct: number; earnedXp: number; lastAttemptAt: Date };
 type Client = Prisma.TransactionClient;
 
-async function lockLearners(client: Client, learnerIds: string[]) {
+export async function lockLearners(client: Client, learnerIds: string[]) {
   for (const learnerId of [...new Set(learnerIds)].sort()) {
     await client.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
   }
@@ -102,6 +104,21 @@ export async function removeQuestionHistory(transaction: Prisma.TransactionClien
   } else {
     await transaction.$executeRaw`UPDATE "Question" SET "id" = "id" WHERE "id" IN (${Prisma.join(ids)})`;
   }
+  const slots = await transaction.contestPaperSlot.findMany({
+    where: { questionId: { in: ids } }, select: { paperKey: true, problemNumber: true },
+  });
+  const paperKeys = [...new Set(slots.map(({ paperKey }) => paperKey))].sort();
+  if (paperKeys.length) {
+    if (process.env.DATABASE_URL?.startsWith("postgres")) {
+      await transaction.$queryRaw`SELECT "key" FROM "ContestPaper" WHERE "key" IN (${Prisma.join(paperKeys)}) ORDER BY "key" FOR UPDATE`;
+    } else {
+      await transaction.$executeRaw`UPDATE "ContestPaper" SET "key" = "key" WHERE "key" IN (${Prisma.join(paperKeys)})`;
+    }
+  }
+  const sessionLearners = paperKeys.length ? await transaction.contestSession.findMany({
+    where: { paperKey: { in: paperKeys } },
+    distinct: ["learnerId"], select: { learnerId: true },
+  }) : [];
   const affected = await transaction.practiceAttempt.findMany({
     where: { questionId: { in: ids } },
     distinct: ["learnerId"],
@@ -109,7 +126,53 @@ export async function removeQuestionHistory(transaction: Prisma.TransactionClien
     select: { learnerId: true },
   });
   const learnerIds = affected.map(({ learnerId }) => learnerId);
-  await lockLearners(transaction, learnerIds);
+  await lockLearners(transaction, learnerIds.concat(sessionLearners.map(({ learnerId }) => learnerId)));
+  const sessions = paperKeys.length ? await transaction.contestSession.findMany({
+    where: { paperKey: { in: paperKeys } },
+    select: {
+      id: true, paperKey: true, status: true, answersJson: true,
+      paper: { select: { level: true } },
+      attempts: { where: { questionId: { in: ids } }, select: { isCorrect: true } },
+    },
+  }) : [];
+  const numbersByPaper = new Map<string, string[]>();
+  for (const slot of slots) {
+    const numbers = numbersByPaper.get(slot.paperKey) ?? [];
+    numbers.push(String(slot.problemNumber));
+    numbersByPaper.set(slot.paperKey, numbers);
+  }
+  for (const session of sessions) {
+    let answers: Record<string, unknown>;
+    try {
+      answers = JSON.parse(session.answersJson) as Record<string, unknown>;
+      if (!answers || typeof answers !== "object" || Array.isArray(answers)) answers = {};
+    } catch {
+      answers = {};
+    }
+    let changed = false;
+    for (const number of numbersByPaper.get(session.paperKey) ?? []) {
+      if (Object.hasOwn(answers, number)) {
+        delete answers[number];
+        changed = true;
+      }
+    }
+    const correct = session.attempts.filter((attempt) => attempt.isCorrect === true).length;
+    const wrong = session.attempts.filter((attempt) => attempt.isCorrect === false).length;
+    if (!changed && !correct && !wrong) continue;
+    const rules = CONTEST_RULES[session.paper.level as ContestSlot["level"]];
+    await transaction.contestSession.update({
+      where: { id: session.id },
+      data: {
+        ...(changed ? { answersJson: JSON.stringify(answers) } : {}),
+        ...(session.status === CONTEST_SESSION_STATUS.SUBMITTED && correct + wrong > 0 ? {
+          correctCount: { decrement: correct },
+          wrongCount: { decrement: wrong },
+          blankCount: { increment: correct + wrong },
+          score: { increment: (correct + wrong) * rules.blankPoints - correct * rules.correctPoints },
+        } : {}),
+      },
+    });
+  }
   const removed = await transaction.practiceAttempt.deleteMany({ where: { questionId: { in: ids } } });
   await reconcileLearnerHistory(transaction, learnerIds);
   return { attempts: removed.count, learners: affected.length };

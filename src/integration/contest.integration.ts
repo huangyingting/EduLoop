@@ -7,6 +7,7 @@ import { POST as submitContest } from "@/app/api/contests/submit/route";
 import { invalidateCatalogCache } from "@/lib/catalog-cache";
 import { USER_ROLE } from "@/lib/domain-constants";
 import * as attempts from "@/lib/practice/attempts";
+import { removeQuestionHistory } from "@/lib/practice/history-removal";
 import { prisma } from "@/lib/prisma";
 import { createRevision, reviewRevision } from "@/lib/studio/revisions";
 import {
@@ -25,6 +26,7 @@ const raceUserId = `${prefix}-race-learner`;
 const editorId = `${prefix}-editor`;
 const paperKey = "2099-amc-10a";
 const otherPaperKey = "2099-amc-10b";
+const deletedPaperKey = "2099-amc-10p";
 let catalog: CatalogFixture;
 
 function getRequest(url: string, cookie: string) {
@@ -55,7 +57,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await prisma.user.deleteMany({ where: { id: { in: [userId, raceUserId, editorId] } } });
-  await prisma.contestPaper.deleteMany({ where: { key: { in: [paperKey, otherPaperKey] } } });
+  await prisma.contestPaper.deleteMany({ where: { key: { in: [paperKey, otherPaperKey, deletedPaperKey] } } });
   await catalog.cleanup();
   await prisma.rateLimitBucket.deleteMany();
   await prisma.$disconnect();
@@ -190,5 +192,37 @@ describe("AMC contest mode", () => {
     expect(next.status).toBe(201);
     expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: started.id } }))
       .toMatchObject({ status: "SUBMITTED", score: 7.5, correctCount: 1, blankCount: 1, activeKey: null });
+  });
+
+  it("does not revive an answer when a question is removed and restored during grading", async () => {
+    await createPaper(deletedPaperKey, ["B", "B"]);
+    invalidateCatalogCache();
+    const cookie = await authCookie(raceUserId);
+    const started = await (await startContest(jsonRequest("http://localhost/api/contests/start", "POST", { paperKey: deletedPaperKey }, cookie))).json();
+    await saveContestAnswers(jsonRequest("http://localhost/api/contests/session", "PATCH", {
+      sessionId: started.id, answers: { 1: "B", 2: "B" },
+    }, cookie));
+    const removedId = `${prefix}-${deletedPaperKey}-2`;
+    const original = attempts.findAttemptQuestion;
+    const lookup = vi.spyOn(attempts, "findAttemptQuestion").mockImplementation(async (questionId) => {
+      if (questionId === removedId) {
+        await prisma.$transaction(async (transaction) => {
+          await removeQuestionHistory(transaction, [removedId]);
+          await transaction.question.delete({ where: { id: removedId } });
+        });
+        await createChoiceQuestion(catalog, removedId, { correct: "B" });
+        await prisma.contestPaperSlot.create({ data: { paperKey: deletedPaperKey, problemNumber: 2, questionId: removedId } });
+      }
+      return original(questionId);
+    });
+    try {
+      const retry = await submitContest(jsonRequest("http://localhost/api/contests/submit", "POST", { sessionId: started.id }, cookie));
+      expect(retry.status).toBe(409);
+    } finally {
+      lookup.mockRestore();
+    }
+    const submitted = await submitContest(jsonRequest("http://localhost/api/contests/submit", "POST", { sessionId: started.id }, cookie));
+    expect(await submitted.json()).toMatchObject({ score: 7.5, correct: 1, wrong: 0, blank: 1 });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: started.id } })).toMatchObject({ answersJson: "{\"1\":\"B\"}" });
   });
 });

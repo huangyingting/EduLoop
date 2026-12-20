@@ -13,6 +13,14 @@ const DEADLINE_GRACE_MS = 30_000;
 
 type Level = ContestSlot["level"];
 
+async function lockPaper(transaction: Prisma.TransactionClient, paperKey: string) {
+  if (process.env.DATABASE_URL?.startsWith("postgres")) {
+    await transaction.$queryRaw`SELECT "key" FROM "ContestPaper" WHERE "key" = ${paperKey} FOR SHARE`;
+  } else {
+    await transaction.$executeRaw`UPDATE "ContestPaper" SET "key" = "key" WHERE "key" = ${paperKey}`;
+  }
+}
+
 function paperView(paper: { key: string; contest: string; year: number; level: string; durationMinutes: number }) {
   return { key: paper.key, contest: paper.contest, year: paper.year, level: paper.level, durationMinutes: paper.durationMinutes };
 }
@@ -138,15 +146,25 @@ export async function startContest(learnerId: string, paperKey: string, now = ne
   }
 
   try {
-    const session = await prisma.contestSession.create({
-      data: {
-        learnerId,
-        paperKey,
-        activeKey: learnerId,
-        deadlineAt: new Date(now.getTime() + paper.durationMinutes * 60_000),
-      },
-      include: { paper: true },
+    const session = await prisma.$transaction(async (transaction) => {
+      await lockPaper(transaction, paperKey);
+      const current = await transaction.contestPaper.findUnique({
+        where: { key: paperKey },
+        include: { slots: { select: { question: { select: { status: true } } } } },
+      });
+      if (!current || current.slots.length !== current.questionCount
+        || current.slots.some(({ question }) => question.status !== QUESTION_STATUS.PUBLISHED)) return null;
+      return transaction.contestSession.create({
+        data: {
+          learnerId,
+          paperKey,
+          activeKey: learnerId,
+          deadlineAt: new Date(now.getTime() + current.durationMinutes * 60_000),
+        },
+        include: { paper: true },
+      });
     });
+    if (!session) return { status: "UNAVAILABLE" };
     return { status: "STARTED", view: await sessionView(session) };
   } catch (error) {
     if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
@@ -163,21 +181,31 @@ export async function saveContestAnswers(
   changes: Record<string, string | null>,
   now = new Date(),
 ) {
-  const session = await prisma.contestSession.findFirst({ where: { id: sessionId, learnerId } });
-  if (!session) return { status: "NOT_FOUND" as const };
-  if (session.status !== CONTEST_SESSION_STATUS.ACTIVE) return { status: "CLOSED" as const };
-  if (session.deadlineAt.getTime() + DEADLINE_GRACE_MS < now.getTime()) return { status: "EXPIRED" as const };
-  const answers = parseAnswers(session.answersJson);
-  for (const [number, label] of Object.entries(changes)) {
-    if (label) answers[number] = label;
-    else delete answers[number];
-  }
-  const saved = await prisma.contestSession.updateMany({
-    where: { id: sessionId, learnerId, status: CONTEST_SESSION_STATUS.ACTIVE, answersJson: session.answersJson },
-    data: { answersJson: JSON.stringify(answers) },
+  const found = await prisma.contestSession.findFirst({ where: { id: sessionId, learnerId }, select: { paperKey: true } });
+  if (!found) return { status: "NOT_FOUND" as const };
+  return prisma.$transaction(async (transaction) => {
+    await lockPaper(transaction, found.paperKey);
+    const session = await transaction.contestSession.findFirst({ where: { id: sessionId, learnerId } });
+    if (!session) return { status: "NOT_FOUND" as const };
+    if (session.status !== CONTEST_SESSION_STATUS.ACTIVE) return { status: "CLOSED" as const };
+    if (session.deadlineAt.getTime() + DEADLINE_GRACE_MS < now.getTime()) return { status: "EXPIRED" as const };
+    const slots = await transaction.contestPaperSlot.findMany({
+      where: { paperKey: session.paperKey }, select: { problemNumber: true },
+    });
+    const valid = new Set(slots.map(({ problemNumber }) => String(problemNumber)));
+    const answers = parseAnswers(session.answersJson);
+    for (const number of Object.keys(answers)) if (!valid.has(number)) delete answers[number];
+    for (const [number, label] of Object.entries(changes)) {
+      if (!valid.has(number)) continue;
+      if (label) answers[number] = label;
+      else delete answers[number];
+    }
+    const saved = await transaction.contestSession.updateMany({
+      where: { id: sessionId, learnerId, status: CONTEST_SESSION_STATUS.ACTIVE, answersJson: session.answersJson },
+      data: { answersJson: JSON.stringify(answers) },
+    });
+    return saved.count ? { status: "SAVED" as const, answers } : { status: "CONFLICT" as const };
   });
-  // A concurrent save changed the row first; the caller simply retries.
-  return saved.count ? { status: "SAVED" as const, answers } : { status: "CONFLICT" as const };
 }
 
 export async function submitContest(learnerId: string, sessionId: string, now = new Date()) {
@@ -211,6 +239,7 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
       question,
       grading,
       contestSessionId: session.id,
+      contestAnswersJson: session.answersJson,
       input: { questionId: question.id, response: [response], clientAttemptId: `contest-${session.id}-${slot.problemNumber}` },
       now,
     });
@@ -224,7 +253,12 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
       select: { clientAttemptId: true, isCorrect: true },
     });
     const byKey = new Map(attempts.map((attempt) => [attempt.clientAttemptId, attempt.isCorrect]));
-    const score = contestScore(session.paper.level as Level, slots.map((slot) => byKey.get(`contest-${session.id}-${slot.problemNumber}`) ?? null));
+    const currentSlots = await transaction.contestPaperSlot.findMany({
+      where: { paperKey: session.paperKey }, select: { problemNumber: true },
+    });
+    const results = currentSlots.map((slot) => byKey.get(`contest-${session.id}-${slot.problemNumber}`) ?? null);
+    while (results.length < session.paper.questionCount) results.push(null);
+    const score = contestScore(session.paper.level as Level, results);
     await transaction.contestSession.updateMany({
       where: { id: session.id, status: CONTEST_SESSION_STATUS.SUBMITTING },
       data: {

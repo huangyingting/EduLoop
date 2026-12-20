@@ -39,6 +39,10 @@ Work from the production-readiness improvement plan (#49).
 
 ### Fixed
 
+- Remove deleted contest answers and count removed problems as blank, including when saves or submissions overlap catalog imports.
+- Refuse contest slot remapping when saved sessions would make existing answers ambiguous.
+- Regrade historical attempts and contest scores when an imported automatic answer key changes.
+- Rebuild learner statistics when imported questions change subject or topic tags.
 - Enforce child-profile limits during concurrent requests and ignore malformed learner-selection cookies.
 - Recheck account activity and guardian status before organization-retention cleanup deletes an account.
 - Enforce classroom, assignment, and membership limits under concurrent requests, and make repeated joins idempotent.

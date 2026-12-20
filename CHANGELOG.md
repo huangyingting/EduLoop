@@ -50,6 +50,7 @@ Work from the production-readiness improvement plan (#49).
 - Serialize personal profile updates to enforce time-zone limits and reject revoked sessions.
 - Recalculate contest scores when editorial answer corrections regrade submitted attempts.
 - Reject stale provider-disconnect requests consistently during concurrent account changes.
+- Preserve learner progress when history reconciliation overlaps new attempts.
 - Bound streamed studio uploads and account exports, and avoid loading complete attempt histories when browsing questions.
 - Re-seeding no longer deletes and recreates every question; only questions removed from the source are deleted, with their learner history, and the affected learners' XP and statistics are rebuilt (#32, ADR 0010).
 - Temporary 503 responses keep the feature-specific error message (#36).

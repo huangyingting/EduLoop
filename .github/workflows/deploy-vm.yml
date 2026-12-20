@@ -43,4 +43,9 @@ jobs:
       release_env_var: APP_VERSION
       database_url_query: schema=public&sslmode=require&connection_limit=8&pool_timeout=10&connect_timeout=5
     secrets:
-      APPLICATION_ENV: ${{ secrets.VM_APP_ENV }}
+      # Account and reminder email go through the vibewatch/sendmail send API
+      # on the same VM; the token is this repository's SENDMAIL_TOKEN secret.
+      APPLICATION_ENV: |
+        ${{ secrets.VM_APP_ENV }}
+        ${{ secrets.SENDMAIL_TOKEN != '' && 'SENDMAIL_URL=http://172.30.0.1:10025' || '' }}
+        ${{ secrets.SENDMAIL_TOKEN != '' && format('SENDMAIL_TOKEN={0}', secrets.SENDMAIL_TOKEN) || '' }}

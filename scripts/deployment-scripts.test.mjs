@@ -25,7 +25,9 @@ test("VM deployment delegates to the pinned Webstack workflow", async () => {
     workflow,
     /database_url_query: schema=public&sslmode=require&connection_limit=8&pool_timeout=10&connect_timeout=5/,
   );
-  assert.match(workflow, /APPLICATION_ENV: \$\{\{ secrets\.VM_APP_ENV \}\}/);
+  assert.match(workflow, /APPLICATION_ENV: \|\n\s+\$\{\{ secrets\.VM_APP_ENV \}\}/);
+  assert.match(workflow, /SENDMAIL_URL=http:\/\/172\.30\.0\.1:10025/);
+  assert.match(workflow, /format\('SENDMAIL_TOKEN=\{0\}', secrets\.SENDMAIL_TOKEN\)/);
   assert.doesNotMatch(workflow, /\bssh\b|\bscp\b|VM_SSH_PRIVATE_KEY|VM_KNOWN_HOSTS/);
 });
 

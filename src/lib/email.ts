@@ -2,6 +2,9 @@ import type { Locale } from "@/i18n/config";
 import { renderEmail, type RenderedEmail } from "@/i18n/emails";
 
 const RESEND_ENDPOINT = "https://api.resend.com/emails";
+// vibewatch/sendmail's send API on the webstack VM: it queues the message and
+// delivers it from the genisisiq.com sender (SPF, DKIM and DMARC aligned).
+const SENDMAIL_MESSAGES_PATH = "/v1/messages";
 
 type EmailEnvironment = Record<string, string | undefined>;
 type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -17,10 +20,60 @@ class EmailProviderResponseError extends Error {
   }
 }
 
-export function emailConfiguration(environment: EmailEnvironment = process.env) {
+type EmailConfiguration =
+  | { provider: "sendmail"; url: string; token: string }
+  | { provider: "resend"; apiKey: string; from: string };
+
+/** sendmail when SENDMAIL_URL and SENDMAIL_TOKEN are set, otherwise Resend, otherwise null. */
+export function emailConfiguration(environment: EmailEnvironment = process.env): EmailConfiguration | null {
+  const url = environment.SENDMAIL_URL?.trim();
+  const token = environment.SENDMAIL_TOKEN?.trim();
+  if (url && token) return { provider: "sendmail", url, token };
   const apiKey = environment.RESEND_API_KEY?.trim();
   const from = environment.AUTH_EMAIL_FROM?.trim();
-  return apiKey && from ? { apiKey, from } : null;
+  return apiKey && from ? { provider: "resend", apiKey, from } : null;
+}
+
+type OutgoingEmail = { to: string; subject: string; text: string; html: string; unsubscribeUrl?: string };
+
+/**
+ * Hands one message to the configured transport. sendmail takes plain text
+ * and signs the one-click unsubscribe headers itself; Resend gets them as
+ * custom headers.
+ */
+export function deliver(configuration: EmailConfiguration, email: OutgoingEmail, fetcher: Fetcher): Promise<Response> {
+  if (configuration.provider === "sendmail") {
+    return fetcher(new URL(SENDMAIL_MESSAGES_PATH, configuration.url).toString(), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${configuration.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: email.to,
+        subject: email.subject,
+        text: email.text,
+        ...(email.unsubscribeUrl ? { listUnsubscribe: email.unsubscribeUrl } : {}),
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+  }
+  return fetcher(RESEND_ENDPOINT, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${configuration.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: configuration.from,
+      to: [email.to],
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
+      ...(email.unsubscribeUrl
+        ? { headers: { "List-Unsubscribe": `<${email.unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } }
+        : {}),
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
 }
 
 function escapeHtml(value: string) {
@@ -44,21 +97,12 @@ export async function sendEmailDeliveryProbe(
   const fetcher = options.fetcher ?? fetch;
   const subject = `EduLoop email delivery probe ${probeId}`;
   const text = `This is an EduLoop production email delivery probe. No account action is required.\n\nProbe ID: ${probeId}\n\nConfirm receipt and the matching delivered event in the email provider before approving launch readiness.`;
-  const response = await fetcher(RESEND_ENDPOINT, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${configuration.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      from: configuration.from,
-      to: [to],
-      subject,
-      text,
-      html: `<p>This is an EduLoop production email delivery probe. No account action is required.</p><p><strong>Probe ID:</strong> ${escapeHtml(probeId)}</p><p>Confirm receipt and the matching delivered event in the email provider before approving launch readiness.</p>`,
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
+  const response = await deliver(configuration, {
+    to,
+    subject,
+    text,
+    html: `<p>This is an EduLoop production email delivery probe. No account action is required.</p><p><strong>Probe ID:</strong> ${escapeHtml(probeId)}</p><p>Confirm receipt and the matching delivered event in the email provider before approving launch readiness.</p>`,
+  }, fetcher);
   if (!response.ok) throw new EmailProviderResponseError(response.status);
 }
 
@@ -70,15 +114,7 @@ async function sendAccountEmail(
 ) {
   const configuration = emailConfiguration(options.environment);
   if (!configuration) throw new Error(messages.unconfigured);
-  const response = await (options.fetcher ?? fetch)(RESEND_ENDPOINT, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${configuration.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ from: configuration.from, to: [to], subject: email.subject, text: email.text, html: email.html }),
-    signal: AbortSignal.timeout(10_000),
-  });
+  const response = await deliver(configuration, { to, subject: email.subject, text: email.text, html: email.html }, options.fetcher ?? fetch);
   if (!response.ok) throw new Error(`${messages.rejected} ${response.status}.`);
 }
 

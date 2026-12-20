@@ -7,9 +7,36 @@ describe("account email delivery", () => {
     expect(emailConfiguration({})).toBeNull();
     expect(emailConfiguration({ RESEND_API_KEY: "key" })).toBeNull();
     expect(emailConfiguration({ RESEND_API_KEY: " key ", AUTH_EMAIL_FROM: " accounts@example.com " })).toEqual({
+      provider: "resend",
       apiKey: "key",
       from: "accounts@example.com",
     });
+    expect(emailConfiguration({ SENDMAIL_URL: "http://172.30.0.1:10025", RESEND_API_KEY: "key", AUTH_EMAIL_FROM: "a@example.com" }))
+      .toMatchObject({ provider: "resend" });
+    expect(emailConfiguration({ SENDMAIL_URL: " http://172.30.0.1:10025 ", SENDMAIL_TOKEN: " token ", RESEND_API_KEY: "key", AUTH_EMAIL_FROM: "a@example.com" }))
+      .toEqual({ provider: "sendmail", url: "http://172.30.0.1:10025", token: "token" });
+  });
+
+  it("queues plain text through the sendmail API when it is configured", async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      void input; void init;
+      return new Response(JSON.stringify({ id: "a".repeat(32), status: "pending" }), { status: 202 });
+    });
+    await sendPasswordResetEmail("learner@example.com", "https://learn.example/reset-password#token=a&b", {
+      environment: { SENDMAIL_URL: "http://172.30.0.1:10025", SENDMAIL_TOKEN: "send-token" },
+      fetcher,
+    });
+    const [endpoint, init] = fetcher.mock.calls[0]!;
+    expect(endpoint).toBe("http://172.30.0.1:10025/v1/messages");
+    expect(init?.headers).toMatchObject({ Authorization: "Bearer send-token" });
+    expect(init?.redirect).toBe("error");
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    expect(body).toEqual({ to: "learner@example.com", subject: expect.any(String), text: expect.stringContaining("#token=a&b") });
+
+    await expect(sendPasswordResetEmail("learner@example.com", "https://learn.example/reset-password", {
+      environment: { SENDMAIL_URL: "http://172.30.0.1:10025", SENDMAIL_TOKEN: "send-token" },
+      fetcher: async () => new Response("{}", { status: 429 }),
+    })).rejects.toThrow("Password recovery email provider returned 429.");
   });
 
   it("sends both plain text and escaped HTML through Resend", async () => {

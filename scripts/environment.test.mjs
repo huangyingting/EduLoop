@@ -55,7 +55,7 @@ test("accepts injected PostgreSQL production configuration", () => {
       EDULOOP_PRIVATE_DEPLOYMENT: "yes",
     }).errors, [
       "EDULOOP_PRIVATE_DEPLOYMENT must be true or false.",
-      "Production account email requires RESEND_API_KEY and AUTH_EMAIL_FROM.",
+      "Production account email requires SENDMAIL_URL and SENDMAIL_TOKEN, or RESEND_API_KEY and AUTH_EMAIL_FROM.",
       "Production legal pages require LEGAL_ENTITY_NAME, LEGAL_CONTACT_EMAIL, and LEGAL_JURISDICTION.",
     ]);
   });
@@ -100,7 +100,7 @@ test("rejects provider drift and unsafe production SQLite", () => {
     "APP_VERSION is required in production.",
     authSecretError,
     "AUTH_URL is required in production.",
-    "Production account email requires RESEND_API_KEY and AUTH_EMAIL_FROM.",
+    "Production account email requires SENDMAIL_URL and SENDMAIL_TOKEN, or RESEND_API_KEY and AUTH_EMAIL_FROM.",
     "Production legal pages require LEGAL_ENTITY_NAME, LEGAL_CONTACT_EMAIL, and LEGAL_JURISDICTION.",
     "PORT must be an integer from 1 through 65535.",
   ]);
@@ -273,4 +273,20 @@ test("validates optional observability settings", () => {
   assert.ok(validateEnvironment({ ...base, QUESTION_ASSET_ORIGIN: "https://assets.example/?sv=sig" }).errors.some((error) => error.startsWith("QUESTION_ASSET_ORIGIN")));
   assert.ok(validateEnvironment({ ...base, OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4318" }).errors.some((error) => error.startsWith("OTEL_EXPORTER_OTLP_ENDPOINT")));
   assert.ok(invalid.some((error) => error.startsWith("SLOW_QUERY_MS")));
+});
+
+test("accepts the sendmail transport instead of Resend and validates its pair", () => {
+  const sendmail = productionEnvironment({
+    RESEND_API_KEY: undefined,
+    AUTH_EMAIL_FROM: undefined,
+    SENDMAIL_URL: "http://172.30.0.1:10025",
+    SENDMAIL_TOKEN: "a".repeat(64),
+  });
+  assert.deepEqual(validateEnvironment(sendmail).errors, []);
+  assert.ok(validateEnvironment({ ...sendmail, SENDMAIL_TOKEN: undefined }).errors.includes(
+    "The sendmail transport requires both SENDMAIL_URL and SENDMAIL_TOKEN.",
+  ));
+  assert.ok(validateEnvironment({ ...sendmail, SENDMAIL_URL: "ftp://mail" }).errors.includes(
+    "SENDMAIL_URL must be an http(s) origin such as http://172.30.0.1:10025.",
+  ));
 });

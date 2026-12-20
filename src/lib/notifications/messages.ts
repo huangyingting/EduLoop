@@ -1,8 +1,7 @@
 import type { Locale } from "@/i18n/config";
 import { emailCatalog, renderEmail } from "@/i18n/emails";
-import { emailConfiguration } from "@/lib/email";
+import { deliver, emailConfiguration } from "@/lib/email";
 
-const RESEND_ENDPOINT = "https://api.resend.com/emails";
 type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export type ReminderEmail = { subject: string; text: string; html: string };
@@ -43,18 +42,6 @@ export async function sendReminderEmail(
 ) {
   const configuration = emailConfiguration(options.environment);
   if (!configuration) throw new Error("Reminder email is not configured.");
-  const response = await (options.fetcher ?? fetch)(RESEND_ENDPOINT, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${configuration.apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      from: configuration.from,
-      to: [to],
-      subject: email.subject,
-      text: email.text,
-      html: email.html,
-      headers: { "List-Unsubscribe": `<${unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
+  const response = await deliver(configuration, { to, ...email, unsubscribeUrl }, options.fetcher ?? fetch);
   if (!response.ok) throw new Error(`Reminder email returned ${response.status}.`);
 }

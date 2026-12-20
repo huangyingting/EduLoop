@@ -144,8 +144,10 @@ export function validateEnvironment(environment) {
         errors.push("AUTH_URL must be a public HTTPS origin without a path, query, or fragment.");
       }
     }
-    if (!privateDeployment && (!environment.RESEND_API_KEY?.trim() || !environment.AUTH_EMAIL_FROM?.trim())) {
-      errors.push("Production account email requires RESEND_API_KEY and AUTH_EMAIL_FROM.");
+    const hasSendmail = Boolean(environment.SENDMAIL_URL?.trim() && environment.SENDMAIL_TOKEN?.trim());
+    const hasResend = Boolean(environment.RESEND_API_KEY?.trim() && environment.AUTH_EMAIL_FROM?.trim());
+    if (!privateDeployment && !hasSendmail && !hasResend) {
+      errors.push("Production account email requires SENDMAIL_URL and SENDMAIL_TOKEN, or RESEND_API_KEY and AUTH_EMAIL_FROM.");
     }
     if (!privateDeployment && (!environment.LEGAL_ENTITY_NAME?.trim() || !environment.LEGAL_CONTACT_EMAIL?.trim() || !environment.LEGAL_JURISDICTION?.trim())) {
       errors.push("Production legal pages require LEGAL_ENTITY_NAME, LEGAL_CONTACT_EMAIL, and LEGAL_JURISDICTION.");
@@ -157,6 +159,17 @@ export function validateEnvironment(environment) {
     errors.push("APP_VERSION must be a non-placeholder release identifier of 1 through 128 letters, numbers, dots, underscores, or hyphens.");
   }
 
+  if (Boolean(environment.SENDMAIL_URL?.trim()) !== Boolean(environment.SENDMAIL_TOKEN?.trim())) {
+    errors.push("The sendmail transport requires both SENDMAIL_URL and SENDMAIL_TOKEN.");
+  }
+  if (environment.SENDMAIL_URL?.trim()) {
+    try {
+      const parsed = new URL(environment.SENDMAIL_URL.trim());
+      if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error();
+    } catch {
+      errors.push("SENDMAIL_URL must be an http(s) origin such as http://172.30.0.1:10025.");
+    }
+  }
   const hasResendKey = Boolean(environment.RESEND_API_KEY?.trim());
   const hasEmailFrom = Boolean(environment.AUTH_EMAIL_FROM?.trim());
   if (environment.NODE_ENV !== "production" && hasResendKey !== hasEmailFrom) {

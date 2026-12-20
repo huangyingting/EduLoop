@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { apiError, apiHandler, enforceRateLimit, readJsonBody } from "@/lib/api";
+import { apiError, apiHandler, enforceRateLimit, readFormDataBody, readJsonBody } from "@/lib/api";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { contentOperatorForRequest } from "@/lib/content-operator";
 import { ASSET_REVIEW_STATUS } from "@/lib/domain-constants";
@@ -19,13 +19,11 @@ async function postAsset(request: Request) {
   if (!isSameOriginRequest(request)) return apiError("Invalid request origin.", 403, "FORBIDDEN");
   const operator = await contentOperatorForRequest(request);
   if (operator.error) return operator.error;
-  const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > MAX_ASSET_BYTES + 64 * 1024) {
-    return apiError("Upload too large", 413, "PAYLOAD_TOO_LARGE", { maxBytes: MAX_ASSET_BYTES });
-  }
   const limited = await enforceRateLimit(request, "studio-assets", { identity: operator.user.id, identityLimit: 20 }, 10 * 60_000);
   if (limited) return limited;
-  const form = await request.formData().catch(() => null);
+  const body = await readFormDataBody(request, MAX_ASSET_BYTES + 64 * 1024);
+  if (!body.ok) return body.response;
+  const form = body.value;
   const file = form?.get("file");
   const questionId = String(form?.get("questionId") ?? "");
   const role = String(form?.get("role") ?? "");

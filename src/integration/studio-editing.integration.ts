@@ -8,6 +8,7 @@ import { PATCH as reviewRevision, POST as createRevision } from "@/app/api/studi
 import { importCatalog, type CatalogQuestion } from "@/lib/catalog-import";
 import { normalizeSourceQuestion } from "@/lib/content";
 import { prisma } from "@/lib/prisma";
+import { MAX_ASSET_BYTES } from "@/lib/studio/assets";
 import { authCookie, createConsentingUser, currentConsent, integrationHeaders, jsonRequest } from "./fixtures";
 
 const prefix = "studio-editing";
@@ -164,6 +165,13 @@ describe("content studio editing", () => {
     };
     const svg = await upload(new TextEncoder().encode("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), "figure.svg");
     expect(svg.status).toBe(400);
+
+    const oversized = await uploadAsset(new Request("http://localhost/api/studio/assets", {
+      method: "POST",
+      headers: { cookie, "content-length": "1", "content-type": "multipart/form-data; boundary=test" },
+      body: "x".repeat(MAX_ASSET_BYTES + 64 * 1024 + 1),
+    }));
+    expect(oversized.status).toBe(413);
 
     const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     const stored = await upload(png, "figure.png");

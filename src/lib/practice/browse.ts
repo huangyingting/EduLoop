@@ -29,7 +29,8 @@ export async function browseQuestions(
         subject: { select: { slug: true, name: true, color: true } },
         grade: { select: { name: true } },
         contestSlots: paperKey ? { where: { paperKey }, select: { problemNumber: true } } : false,
-        attempts: { where: { learnerId }, orderBy: { createdAt: "desc" }, select: { isCorrect: true } },
+        attempts: { where: { learnerId }, orderBy: { createdAt: "desc" }, take: 1, select: { isCorrect: true } },
+        _count: { select: { attempts: { where: { learnerId } } } },
       },
     }),
   ]);
@@ -41,7 +42,7 @@ export async function browseQuestions(
     difficulty: question.difficulty,
     type: question.type,
     problemNumber: question.contestSlots?.[0]?.problemNumber ?? null,
-    attempts: question.attempts.length,
+    attempts: question._count.attempts,
     lastResult: question.attempts[0]?.isCorrect ?? null,
   }));
   // A paper is short and read in problem order.

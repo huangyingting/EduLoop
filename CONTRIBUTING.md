@@ -4,7 +4,7 @@ Thanks for helping. This guide covers the workflow every change follows, plus th
 
 ## Workflow
 
-1. Branch from `main`. Keep each pull request to one concern.
+1. Branch from `dev` and target pull requests at `dev`. Keep each pull request to one concern.
 2. Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `build:`, `ci:`, `chore:`. Reference the issue (`Closes #123`).
 3. Add an entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for anything a learner, operator, or contributor would notice.
 4. Before opening the pull request, run:
@@ -17,6 +17,10 @@ Thanks for helping. This guide covers the workflow every change follows, plus th
    | `npm run build` | `npm run data:verify`, `npm run seed:verify`, `npm run docs:check` for content changes |
 
 5. In the pull request, explain the intent, list the commands you ran, include screenshots for UI changes, and call out schema, migration, import, or source-data effects.
+
+To release, open a pull request from `dev` into protected `main`. After a push to `main` passes CI, GitHub creates a release with generated notes and a `release-<commit SHA>` tag. The existing VM deployment also runs after successful `main` CI; a release does not itself confirm deployment success. Dependabot targets `dev`.
+
+After merging a release, merge `main` back into `dev` and push `dev` so it includes the release merge commit before the next release pull request.
 
 ## Code changes
 

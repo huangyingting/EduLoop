@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiError, apiHandler, MAX_JSON_BODY_BYTES, readJsonBody } from "./api";
+import { apiError, apiHandler, MAX_JSON_BODY_BYTES, readFormDataBody, readJsonBody } from "./api";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -134,5 +134,30 @@ describe("API contract", () => {
     }));
     expect(streamed.ok).toBe(false);
     if (!streamed.ok) expect(streamed.response.status).toBe(413);
+  });
+
+  it("parses bounded multipart bodies and rejects oversized streams with misleading lengths", async () => {
+    const form = new FormData();
+    form.set("name", "diagram");
+    const parsed = await readFormDataBody(new Request("http://localhost/api/test", {
+      method: "POST",
+      body: form,
+    }), 1024);
+    expect(parsed.ok && parsed.value?.get("name")).toBe("diagram");
+
+    const oversized = await readFormDataBody(new Request("http://localhost/api/test", {
+      method: "POST",
+      headers: { "content-length": "1", "content-type": "multipart/form-data; boundary=test" },
+      body: "x".repeat(1025),
+    }), 1024);
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) expect(oversized.response.status).toBe(413);
+
+    const malformed = await readFormDataBody(new Request("http://localhost/api/test", {
+      method: "POST",
+      headers: { "content-type": "multipart/form-data" },
+      body: "invalid",
+    }), 1024);
+    expect(malformed).toEqual({ ok: true, value: null });
   });
 });

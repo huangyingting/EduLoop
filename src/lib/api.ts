@@ -37,12 +37,12 @@ export function apiMessageError(messageKey: ErrorMessageKey, status: number, cod
   return apiError(en.errors[messageKey], status, code, details, messageKey);
 }
 
-export async function readJsonBody(
+async function readBoundedBody(
   request: Request,
-  maxBytes = MAX_JSON_BODY_BYTES,
-): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+  maxBytes: number,
+): Promise<{ ok: true; value: Uint8Array<ArrayBuffer> | null } | { ok: false; response: Response }> {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) {
-    throw new RangeError("JSON body limit must be a positive integer.");
+    throw new RangeError("Body limit must be a positive integer.");
   }
 
   const contentLength = request.headers.get("content-length")?.trim();
@@ -82,12 +82,40 @@ export async function readJsonBody(
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return { ok: true, value: JSON.parse(text) };
+    return { ok: true, value: bytes };
   } catch {
     return { ok: true, value: null };
   } finally {
     reader.releaseLock();
+  }
+}
+
+export async function readJsonBody(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+  const body = await readBoundedBody(request, maxBytes);
+  if (!body.ok || !body.value) return body;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(body.value);
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: true, value: null };
+  }
+}
+
+export async function readFormDataBody(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; value: FormData | null } | { ok: false; response: Response }> {
+  const body = await readBoundedBody(request, maxBytes);
+  if (!body.ok) return body;
+  if (!body.value) return { ok: true, value: null };
+  try {
+    const headers = { "Content-Type": request.headers.get("content-type") ?? "" };
+    return { ok: true, value: await new Response(body.value, { headers }).formData() };
+  } catch {
+    return { ok: true, value: null };
   }
 }
 

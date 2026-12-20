@@ -225,6 +225,16 @@ describe("practice hot paths", () => {
     expect(browse.total).toBeGreaterThanOrEqual(13);
     expect(browse.items.find((item: { id: string }) => item.id === questionIds[0])).toMatchObject({ attempts: 1, lastResult: true });
     expect(JSON.stringify(browse)).not.toMatch(/correctAnswer|explanation/);
+
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: learnerUserId } });
+    const otherLearner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: unseenUserId } });
+    await prisma.practiceAttempt.createMany({ data: [
+      { learnerId: learner.id, questionId: questionIds[0], response: "[]", isCorrect: true, createdAt: new Date("2030-01-01T00:00:00Z") },
+      { learnerId: learner.id, questionId: questionIds[0], response: "[]", isCorrect: false, createdAt: new Date("2030-01-02T00:00:00Z") },
+      { learnerId: otherLearner.id, questionId: questionIds[0], response: "[]", isCorrect: true, createdAt: new Date("2030-01-03T00:00:00Z") },
+    ] });
+    const repeated = await (await browseQuestions(getRequest(`http://localhost/api/questions/browse?subject=${prefix}-subject&page=1`, cookie))).json();
+    expect(repeated.items.find((item: { id: string }) => item.id === questionIds[0])).toMatchObject({ attempts: 3, lastResult: false });
   });
 
   it("does not create a learner profile when a signed-in account only reads", async () => {

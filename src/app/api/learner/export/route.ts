@@ -3,97 +3,12 @@ import { z } from "zod";
 import { apiError, apiMessageError, apiHandler, enforceRateLimit } from "@/lib/api";
 import { getSessionUser } from "@/lib/auth";
 import { hasRecentAuthentication } from "@/lib/auth-validation";
-import { errorLogMetadata } from "@/lib/logging";
 import { prisma } from "@/lib/prisma";
+import { EXPORT_PAGE_SIZE, streamExport, type ExportSection } from "@/lib/stream-export";
 
 export const dynamic = "force-dynamic";
 
 const querySchema = z.object({});
-const EXPORT_PAGE_SIZE = 250;
-
-type ExportEntry = { cursor: string; value: unknown };
-type ExportSection = {
-  name: string;
-  load: (cursor: string | null) => Promise<ExportEntry[]>;
-};
-
-function streamExport(
-  exportedAt: Date,
-  account: Record<string, unknown>,
-  accountSections: ExportSection[],
-  learner: Record<string, unknown> | null,
-  learnerSections: ExportSection[],
-  childLearners: Array<{ metadata: Record<string, unknown>; sections: ExportSection[] }>,
-) {
-  const encoder = new TextEncoder();
-  let cancelled = false;
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const write = (value: string) => controller.enqueue(encoder.encode(value));
-      try {
-        const header = JSON.stringify({
-          format: "EduLoop account export",
-          version: 3,
-          exportedAt: exportedAt.toISOString(),
-        });
-        const writeSectionedObject = async (
-          metadata: Record<string, unknown>,
-          sections: ExportSection[],
-        ) => {
-          const serialized = JSON.stringify(metadata);
-          write(serialized.slice(0, -1));
-          for (const section of sections) {
-            if (cancelled) return;
-            write(`,${JSON.stringify(section.name)}:[`);
-            let first = true;
-            let cursor: string | null = null;
-            while (!cancelled) {
-              const page = await section.load(cursor);
-              for (const entry of page) {
-                write(`${first ? "" : ","}${JSON.stringify(entry.value) ?? "null"}`);
-                first = false;
-              }
-              if (page.length < EXPORT_PAGE_SIZE) break;
-              cursor = page.at(-1)?.cursor ?? null;
-              if (!cursor) break;
-            }
-            if (cancelled) return;
-            write("]");
-          }
-          write("}");
-        };
-
-        write(`${header.slice(0, -1)},"account":`);
-        await writeSectionedObject(account, accountSections);
-        if (cancelled) return;
-        write(",\"learner\":");
-        if (learner) await writeSectionedObject(learner, learnerSections);
-        else write("null");
-        if (cancelled) return;
-        // Child profiles this account manages, each with the same sections.
-        write(",\"childLearners\":[");
-        for (const [index, child] of childLearners.entries()) {
-          if (index) write(",");
-          await writeSectionedObject(child.metadata, child.sections);
-          if (cancelled) return;
-        }
-        write("]}");
-        controller.close();
-      } catch (error) {
-        console.error(JSON.stringify({
-          level: "error",
-          event: "learner_export_stream_failed",
-          ...errorLogMetadata(error),
-        }));
-        controller.error(error);
-      }
-    },
-    cancel() {
-      cancelled = true;
-    },
-  });
-}
-
 const learnerProjection = {
   displayName: true,
   knowledgeBand: { select: { slug: true, name: true } },

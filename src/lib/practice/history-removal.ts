@@ -1,10 +1,16 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { calendarDay, effectiveTimeZone } from "@/lib/dates";
 import { topicTagSelect } from "./learner-stats";
 import { levelForXp } from "./rewards";
 
 type Counter = { attempts: number; correct: number; earnedXp: number; lastAttemptAt: Date };
-type Client = Prisma.TransactionClient | PrismaClient;
+type Client = Prisma.TransactionClient;
+
+async function lockLearners(client: Client, learnerIds: string[]) {
+  for (const learnerId of [...new Set(learnerIds)].sort()) {
+    await client.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
+  }
+}
 
 function add(map: Map<string, Counter>, key: string, attempt: { isCorrect: boolean | null; earnedXp: number; createdAt: Date }) {
   const current = map.get(key) ?? { attempts: 0, correct: 0, earnedXp: 0, lastAttemptAt: attempt.createdAt };
@@ -21,7 +27,9 @@ function add(map: Map<string, Counter>, key: string, attempt: { isCorrect: boole
 // rating). Counters left over from deleted attempts disappear. Streaks and
 // earned badges are not recalculated.
 export async function reconcileLearnerHistory(client: Client, learnerIds: string[]) {
-  for (const learnerId of new Set(learnerIds)) {
+  const uniqueLearners = [...new Set(learnerIds)].sort();
+  await lockLearners(client, uniqueLearners);
+  for (const learnerId of uniqueLearners) {
     const learner = await client.learnerProfile.findUnique({ where: { id: learnerId }, select: { timeZone: true } });
     if (!learner) continue;
     const timeZone = effectiveTimeZone(learner.timeZone);
@@ -88,12 +96,21 @@ export async function reconcileLearnerHistory(client: Client, learnerIds: string
 // made them. Callers delete the questions afterwards.
 export async function removeQuestionHistory(transaction: Prisma.TransactionClient, questionIds: string[]) {
   if (!questionIds.length) return { attempts: 0, learners: 0 };
+  const ids = [...new Set(questionIds)].sort();
+  if (process.env.DATABASE_URL?.startsWith("postgres")) {
+    await transaction.$queryRaw`SELECT "id" FROM "Question" WHERE "id" IN (${Prisma.join(ids)}) ORDER BY "id" FOR UPDATE`;
+  } else {
+    await transaction.$executeRaw`UPDATE "Question" SET "id" = "id" WHERE "id" IN (${Prisma.join(ids)})`;
+  }
   const affected = await transaction.practiceAttempt.findMany({
-    where: { questionId: { in: questionIds } },
+    where: { questionId: { in: ids } },
     distinct: ["learnerId"],
+    orderBy: { learnerId: "asc" },
     select: { learnerId: true },
   });
-  const removed = await transaction.practiceAttempt.deleteMany({ where: { questionId: { in: questionIds } } });
-  await reconcileLearnerHistory(transaction, affected.map(({ learnerId }) => learnerId));
+  const learnerIds = affected.map(({ learnerId }) => learnerId);
+  await lockLearners(transaction, learnerIds);
+  const removed = await transaction.practiceAttempt.deleteMany({ where: { questionId: { in: ids } } });
+  await reconcileLearnerHistory(transaction, learnerIds);
   return { attempts: removed.count, learners: affected.length };
 }

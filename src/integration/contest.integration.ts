@@ -5,8 +5,10 @@ import { GET as getContestSession, PATCH as saveContestAnswers } from "@/app/api
 import { POST as startContest } from "@/app/api/contests/start/route";
 import { POST as submitContest } from "@/app/api/contests/submit/route";
 import { invalidateCatalogCache } from "@/lib/catalog-cache";
+import { USER_ROLE } from "@/lib/domain-constants";
 import * as attempts from "@/lib/practice/attempts";
 import { prisma } from "@/lib/prisma";
+import { createRevision, reviewRevision } from "@/lib/studio/revisions";
 import {
   authCookie,
   createCatalogFixture,
@@ -19,6 +21,8 @@ import {
 
 const prefix = "contest-flow";
 const userId = `${prefix}-learner`;
+const raceUserId = `${prefix}-race-learner`;
+const editorId = `${prefix}-editor`;
 const paperKey = "2099-amc-10a";
 const otherPaperKey = "2099-amc-10b";
 let catalog: CatalogFixture;
@@ -44,11 +48,13 @@ beforeAll(async () => {
   await createPaper(paperKey, ["B", "B", "B"]);
   await createPaper(otherPaperKey, ["A", "B"]);
   await createConsentingUser(userId);
+  await createConsentingUser(raceUserId);
+  await prisma.user.create({ data: { id: editorId, email: `${editorId}@example.com`, role: USER_ROLE.CONTENT_EDITOR } });
   invalidateCatalogCache();
 });
 
 afterAll(async () => {
-  await prisma.user.deleteMany({ where: { id: userId } });
+  await prisma.user.deleteMany({ where: { id: { in: [userId, raceUserId, editorId] } } });
   await prisma.contestPaper.deleteMany({ where: { key: { in: [paperKey, otherPaperKey] } } });
   await catalog.cleanup();
   await prisma.rateLimitBucket.deleteMany();
@@ -124,6 +130,51 @@ describe("AMC contest mode", () => {
     const list = await (await listContests(getRequest("http://localhost/api/contests?level=AMC-10", cookie))).json();
     expect(list.papers.find(({ key }: { key: string }) => key === paperKey)).toMatchObject({ bestScore: 7.5, attempts: 1 });
     expect(list.activeSession).toBeNull();
+  });
+
+  it("updates submitted contest scores when an answer key is corrected", async () => {
+    const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const created = await createRevision({
+      questionId: `${prefix}-${paperKey}-1`, stem: "Corrected", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+      answer: "A", correctLabels: ["A"], explanation: null, topicTagIds: null, reason: "Correct the answer",
+    }, operator);
+    if (created.status !== "CREATED") throw new Error("Could not create revision.");
+    expect((await reviewRevision(created.revision.id, "APPROVE", operator, null)).status).toBe("APPLIED");
+    const cookie = await authCookie(userId);
+    const view = await getContestSession(getRequest(`http://localhost/api/contests/session?id=${sessionId}`, cookie));
+    const result = await view.json();
+    expect(result).toMatchObject({ score: 1.5, correct: 0, wrong: 2, blank: 1 });
+    expect(result.problems[0].isCorrect).toBe(false);
+  });
+
+  it("uses regraded attempts when an answer key changes during submission", async () => {
+    const cookie = await authCookie(raceUserId);
+    const started = await (await startContest(jsonRequest("http://localhost/api/contests/start", "POST", { paperKey }, cookie))).json();
+    await saveContestAnswers(jsonRequest("http://localhost/api/contests/session", "PATCH", {
+      sessionId: started.id, answers: { 1: "A", 2: "B" },
+    }, cookie));
+    const original = attempts.findAttemptQuestion;
+    const lookup = vi.spyOn(attempts, "findAttemptQuestion").mockImplementation(async (questionId) => {
+      if (questionId === `${prefix}-${paperKey}-2`) {
+        const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+        const revision = await createRevision({
+          questionId: `${prefix}-${paperKey}-1`, stem: "Corrected again", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+          answer: "B", correctLabels: ["B"], explanation: null, topicTagIds: null, reason: "Correct the answer",
+        }, operator);
+        if (revision.status !== "CREATED") throw new Error("Could not create revision.");
+        expect((await reviewRevision(revision.revision.id, "APPROVE", operator, null)).status).toBe("APPLIED");
+      }
+      return original(questionId);
+    });
+    try {
+      const submitted = await submitContest(jsonRequest("http://localhost/api/contests/submit", "POST", { sessionId: started.id }, cookie));
+      expect(submitted.status).toBe(200);
+      expect(await submitted.json()).toMatchObject({ score: 7.5, correct: 1, wrong: 1, blank: 1 });
+      expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: sessionId } }))
+        .toMatchObject({ score: 7.5, correctCount: 1, wrongCount: 1, blankCount: 1 });
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("closes answers after the deadline and grades an expired paper before starting another", async () => {

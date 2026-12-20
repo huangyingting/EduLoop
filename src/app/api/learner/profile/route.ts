@@ -3,9 +3,9 @@ import { apiError, apiMessageError, apiHandler, enforceRateLimit, readJsonBody }
 import { getSessionUser } from "@/lib/auth";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { cachedCatalogValue } from "@/lib/catalog-cache";
-import { ensureLearnerForUser } from "@/lib/learner-identity";
 import { isValidTimeZone } from "@/lib/dates";
-import { canChangeTimeZone, learnerProfileInputSchema } from "@/lib/learner-profile";
+import { learnerProfileInputSchema } from "@/lib/learner-profile";
+import { updatePersonalLearnerProfile } from "@/lib/learner-profile-service";
 import { prisma } from "@/lib/prisma";
 import { QUESTION_STATUS } from "@/lib/domain-constants";
 
@@ -96,28 +96,16 @@ async function patchProfile(request: Request) {
     return apiMessageError("gradeOutsideBand", 400, "INVALID_REQUEST");
   }
 
-  const learner = await ensureLearnerForUser(user.id, user.displayName);
   const requestedTimeZone = parsed.data.timeZone;
-  const changesTimeZone = Boolean(requestedTimeZone && requestedTimeZone !== learner.timeZone);
   if (requestedTimeZone && !isValidTimeZone(requestedTimeZone)) {
     return apiMessageError("timeZoneUnknown", 400, "INVALID_REQUEST");
   }
-  if (changesTimeZone && learner.timeZone && !canChangeTimeZone(learner.timeZoneUpdatedAt)) {
-    return apiMessageError("timeZoneLocked", 409, "CONFLICT");
-  }
   const displayName = parsed.data.displayName || null;
-  await prisma.$transaction([
-    prisma.user.update({ where: { id: user.id }, data: { name: displayName } }),
-    prisma.learnerProfile.update({
-      where: { id: learner.id },
-      data: {
-        displayName,
-        knowledgeBandId: band?.id ?? null,
-        knowledgeGradeId: grade?.id ?? null,
-        ...(changesTimeZone ? { timeZone: requestedTimeZone, timeZoneUpdatedAt: new Date() } : {}),
-      },
-    }),
-  ]);
+  const outcome = await updatePersonalLearnerProfile(user, {
+    displayName, knowledgeBandId: band?.id ?? null, knowledgeGradeId: grade?.id ?? null, timeZone: requestedTimeZone,
+  });
+  if (outcome === "SECURITY_CONFLICT") return apiMessageError("securityChanged", 409, "CONFLICT");
+  if (outcome === "TIME_ZONE_LOCKED") return apiMessageError("timeZoneLocked", 409, "CONFLICT");
 
   return NextResponse.json(await profileResponse({ ...user, displayName }), {
     headers: { "Cache-Control": "no-store" },

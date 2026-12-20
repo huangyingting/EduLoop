@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
+import { CONTEST_RULES, type ContestSlot } from "@/lib/contest-papers";
 import { calendarDay, effectiveTimeZone } from "@/lib/dates";
-import { REVIEW_ITEM_STATUS, TAG_DIMENSION } from "@/lib/domain-constants";
+import { CONTEST_SESSION_STATUS, REVIEW_ITEM_STATUS, TAG_DIMENSION } from "@/lib/domain-constants";
 import { nextReviewState } from "@/lib/practice/review-scheduler";
 
 export type RegradeSummary = { checked: number; nowCorrect: number; nowIncorrect: number; learners: number };
@@ -77,7 +78,7 @@ export async function regradeQuestionAttempts(
   const attempts = await transaction.practiceAttempt.findMany({
     where: { questionId, isSelfAssessed: false, isCorrect: { not: null } },
     select: {
-      id: true, learnerId: true, sessionId: true, response: true, isCorrect: true, createdAt: true,
+      id: true, learnerId: true, sessionId: true, contestSessionId: true, response: true, isCorrect: true, createdAt: true,
       learner: { select: { timeZone: true } },
     },
   });
@@ -87,6 +88,7 @@ export async function regradeQuestionAttempts(
   });
   const summary: RegradeSummary = { checked: attempts.length, nowCorrect: 0, nowIncorrect: 0, learners: 0 };
   const learners = new Set<string>();
+  const contestDeltas = new Map<string, number>();
   for (const attempt of attempts) {
     const isCorrect = correctLabels.length > 0 && sameLabels(attempt.response, correctLabels);
     if (isCorrect === attempt.isCorrect) continue;
@@ -112,6 +114,9 @@ export async function regradeQuestionAttempts(
     if (attempt.sessionId) {
       await transaction.practiceSession.updateMany({ where: { id: attempt.sessionId }, data: { correctCount: { increment: delta } } });
     }
+    if (attempt.contestSessionId) {
+      contestDeltas.set(attempt.contestSessionId, (contestDeltas.get(attempt.contestSessionId) ?? 0) + delta);
+    }
     if (!isCorrect) {
       // A newly wrong answer enters mistake review unless already there.
       const existing = await transaction.reviewItem.findUnique({
@@ -126,6 +131,21 @@ export async function regradeQuestionAttempts(
         });
       }
     }
+  }
+  const contests = await transaction.contestSession.findMany({
+    where: { id: { in: [...contestDeltas.keys()] }, status: CONTEST_SESSION_STATUS.SUBMITTED },
+    select: { id: true, paper: { select: { level: true } } },
+  });
+  for (const contest of contests) {
+    const delta = contestDeltas.get(contest.id)!;
+    await transaction.contestSession.updateMany({
+      where: { id: contest.id, status: CONTEST_SESSION_STATUS.SUBMITTED },
+      data: {
+        correctCount: { increment: delta },
+        wrongCount: { decrement: delta },
+        score: { increment: delta * CONTEST_RULES[contest.paper.level as ContestSlot["level"]].correctPoints },
+      },
+    });
   }
   summary.learners = learners.size;
   return summary;

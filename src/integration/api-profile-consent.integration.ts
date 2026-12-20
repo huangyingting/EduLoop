@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { POST as acceptLegalConsent } from "@/app/api/auth/consent/route";
 import { DELETE as deleteLearner, GET as getLearner } from "@/app/api/learner/route";
@@ -8,6 +8,7 @@ import { GET as getLearnerProfile, PATCH as updateLearnerProfile } from "@/app/a
 import { POST as createAttempt } from "@/app/api/attempts/route";
 import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/auth";
+import { updatePersonalLearnerProfile } from "@/lib/learner-profile-service";
 import { calendarDay, calendarDaysBefore } from "@/lib/dates";
 import { PRIVACY_VERSION, TERMS_VERSION } from "@/lib/legal";
 import { choiceId, headers, authUserId, consentUserId, shieldUserId, profileUserId, consentData, request, authCookie, registerApiFixtures } from "./api-shared";
@@ -60,6 +61,51 @@ describe("learner profile, consent, and sessions", () => {
       knowledgeGrade: "integration-grade-7",
     }, cookie));
     expect(invalid.status).toBe(400);
+  });
+
+  it("allows only one concurrent time-zone change within the daily limit", async () => {
+    await prisma.learnerProfile.update({
+      where: { userId: profileUserId },
+      data: { timeZone: "Etc/UTC", timeZoneUpdatedAt: new Date("2020-01-01T00:00:00Z") },
+    });
+    const cookie = await authCookie(profileUserId);
+    const original = prisma.learnerProfile.upsert.bind(prisma.learnerProfile) as unknown as (args: unknown) => Promise<unknown>;
+    const lookup = vi.spyOn(prisma.learnerProfile, "upsert");
+    const controllable = lookup as unknown as { mockImplementation: (implementation: (args: unknown) => Promise<unknown>) => void };
+    let arrived = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    controllable.mockImplementation(async (args) => {
+      const learner = await original(args);
+      arrived += 1;
+      if (arrived === 2) release();
+      await barrier;
+      return learner;
+    });
+    try {
+      const results = await Promise.all(["Asia/Shanghai", "America/New_York"].map((timeZone) =>
+        updateLearnerProfile(request("http://localhost/api/learner/profile", "PATCH", {
+          displayName: "Test", knowledgeBand: null, knowledgeGrade: null, timeZone,
+        }, cookie)),
+      ));
+      expect(results.map(({ status }) => status).sort()).toEqual([200, 409]);
+      const current = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: profileUserId } });
+      expect((await updateLearnerProfile(request("http://localhost/api/learner/profile", "PATCH", {
+        displayName: "Test", knowledgeBand: null, knowledgeGrade: null, timeZone: current.timeZone,
+      }, cookie))).status).toBe(200);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it("rejects a profile update when the authenticated session was revoked", async () => {
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: profileUserId } });
+    await prisma.user.update({ where: { id: user.id }, data: { sessionVersion: { increment: 1 } } });
+    expect(await updatePersonalLearnerProfile(
+      { id: user.id, displayName: user.name, sessionVersion: user.sessionVersion },
+      { displayName: "Stale", knowledgeBandId: null, knowledgeGradeId: null },
+    )).toBe("SECURITY_CONFLICT");
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: user.id } })).name).toBe(user.name);
   });
 
   it("gates persistent APIs until an adult or guardian accepts current legal versions", async () => {

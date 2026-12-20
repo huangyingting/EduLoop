@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import type { AdapterAccount } from "next-auth/adapters";
 import { prisma } from "@/lib/prisma";
+import { claimAuthenticatedSecurityState } from "@/lib/security-state";
 import type { SocialProviderId } from "@/lib/social-providers";
 import { USER_ROLE } from "@/lib/domain-constants";
 
@@ -100,6 +101,12 @@ export async function disconnectProviderAccount(
   for (let attempt = 0; attempt < MAX_DISCONNECT_ATTEMPTS; attempt += 1) {
     try {
       return await prisma.$transaction(async (transaction) => {
+        const secured = await claimAuthenticatedSecurityState(transaction, { userId, sessionVersion: expectedSessionVersion });
+        if (!secured) {
+          return await transaction.user.count({ where: { id: userId } })
+            ? { status: "CONFLICT" } as const
+            : { status: "NOT_FOUND" } as const;
+        }
         const user = await transaction.user.findUnique({
           where: { id: userId },
           select: {

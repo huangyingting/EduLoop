@@ -5,6 +5,18 @@ import { nextReviewState } from "@/lib/practice/review-scheduler";
 
 export type RegradeSummary = { checked: number; nowCorrect: number; nowIncorrect: number; learners: number };
 
+export async function lockQuestionLearners(transaction: Prisma.TransactionClient, questionId: string) {
+  const learners = await transaction.practiceAttempt.findMany({
+    where: { questionId, isCorrect: { not: null } },
+    distinct: ["learnerId"],
+    orderBy: { learnerId: "asc" },
+    select: { learnerId: true },
+  });
+  for (const { learnerId } of learners) {
+    await transaction.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
+  }
+}
+
 export async function reconcileQuestionTopicStats(
   transaction: Prisma.TransactionClient,
   questionId: string,

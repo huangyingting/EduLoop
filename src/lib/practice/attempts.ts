@@ -11,6 +11,8 @@ import { attemptXp, levelForXp, nextStreakState } from "./rewards";
 
 export type AttemptQuestion = {
   id: string;
+  updatedAt: Date;
+  revisionId: string | null;
   difficulty: string;
   correctAnswer: string | null;
   answer: string;
@@ -27,6 +29,8 @@ export async function findAttemptQuestion(questionId: string): Promise<AttemptQu
     where: { id: questionId, status: QUESTION_STATUS.PUBLISHED },
     select: {
       id: true,
+      updatedAt: true,
+      revisionId: true,
       difficulty: true,
       correctAnswer: true,
       answer: true,
@@ -65,7 +69,9 @@ export function guestAttemptResult(
   };
 }
 
-type RecordedAttempt = { status: "RECORDED"; result: AttemptResult } | { status: "CONFLICT" };
+type RecordedAttempt = { status: "RECORDED"; result: AttemptResult } | { status: "CONFLICT" } | { status: "STALE_QUESTION" };
+
+class StaleQuestion extends Error {}
 
 async function replayAttempt(
   clientAttemptId: string,
@@ -144,6 +150,11 @@ export async function recordLearnerAttempt(params: {
   let recorded;
   try {
     recorded = await prisma.$transaction(async (transaction) => {
+      if (process.env.DATABASE_URL?.startsWith("postgres")) {
+        await transaction.$queryRaw`SELECT "id" FROM "Question" WHERE "id" = ${question.id} FOR SHARE`;
+      } else {
+        await transaction.$executeRaw`UPDATE "Question" SET "id" = "id" WHERE "id" = ${question.id}`;
+      }
       const learner = await transaction.learnerProfile.findUniqueOrThrow({ where: { id: learnerId } });
       const session = input.sessionId ? await transaction.practiceSession.findFirst({
         where: { id: input.sessionId, learnerId, status: PRACTICE_SESSION_STATUS.ACTIVE },
@@ -166,6 +177,12 @@ export async function recordLearnerAttempt(params: {
         hintsUsed,
         earnedXp,
       } });
+      const currentQuestion = await transaction.question.findFirst({
+        where: { id: question.id, status: QUESTION_STATUS.PUBLISHED },
+        select: { updatedAt: true, revisionId: true },
+      });
+      if (!currentQuestion || currentQuestion.revisionId !== question.revisionId
+        || currentQuestion.updatedAt.getTime() !== question.updatedAt.getTime()) throw new StaleQuestion();
       let updatedLearner = await transaction.learnerProfile.update({
         where: { id: learnerId },
         data: {
@@ -260,6 +277,7 @@ export async function recordLearnerAttempt(params: {
       return { attempt, updatedLearner, activity, streak, sessionProgress, newBadges };
     });
   } catch (error) {
+    if (error instanceof StaleQuestion) return { status: "STALE_QUESTION" };
     if (isUniqueConflict(error) && input.clientAttemptId) {
       const replay = await replayAttempt(input.clientAttemptId, learnerId, question, today);
       if (replay) return replay;
@@ -327,6 +345,8 @@ export async function assessWrittenAttempt(
     if (!attempt) return { status: "NOT_FOUND" as const };
     if (!attempt.isSelfAssessed || attempt.isCorrect !== null) return { status: "ALREADY_ASSESSED" as const };
 
+    await transaction.$executeRaw`UPDATE "Question" SET "id" = "id" WHERE "id" = ${attempt.questionId}`;
+    await transaction.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
     const claimed = await transaction.practiceAttempt.updateMany({
       where: { id: attempt.id, learnerId, isSelfAssessed: true, isCorrect: null },
       data: { isCorrect: input.isCorrect },

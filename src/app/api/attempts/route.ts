@@ -75,6 +75,7 @@ async function postAttempt(request: Request) {
     input,
   });
   if (outcome.status === "CONFLICT") return apiError("Attempt key already used", 409, "CONFLICT");
+  if (outcome.status === "STALE_QUESTION") return apiError("The question changed; please reload it and try again.", 409, "CONFLICT");
   return NextResponse.json(outcome.result);
 }
 

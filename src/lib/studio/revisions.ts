@@ -4,7 +4,7 @@ import { topicTagSelect } from "@/lib/practice/learner-stats";
 import { prisma } from "@/lib/prisma";
 import { claimAuthenticatedSecurityState, type SecurityActor } from "@/lib/security-state";
 import { applyRevision } from "./apply-revision";
-import { reconcileQuestionTopicStats, regradeQuestionAttempts, type RegradeSummary } from "./regrade";
+import { lockQuestionLearners, reconcileQuestionTopicStats, regradeQuestionAttempts, type RegradeSummary } from "./regrade";
 
 export type RevisionInput = {
   questionId: string;
@@ -108,6 +108,7 @@ export async function reviewRevision(
         data: { status: REVISION_STATUS.SUPERSEDED },
       });
     }
+    if (changesKey || nextTopics) await lockQuestionLearners(transaction, revision.questionId);
     await applyRevision(transaction, revision);
     const regrade = changesKey
       ? await regradeQuestionAttempts(transaction, revision.questionId, revision.correctAnswer ? JSON.parse(revision.correctAnswer) as string[] : [], now)

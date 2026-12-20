@@ -20,6 +20,8 @@ Thanks for helping. This guide covers the workflow every change follows, plus th
 
 To release, open a pull request from `dev` into protected `main`. After a push to `main` passes CI, GitHub creates a release with generated notes and a `release-<commit SHA>` tag. The existing VM deployment also runs after successful `main` CI; a release does not itself confirm deployment success. Dependabot targets `dev`.
 
+After merging a release, merge `main` back into `dev` and push `dev` so it includes the release merge commit before the next release pull request.
+
 ## Code changes
 
 - Route handlers parse input, authenticate, rate limit, and map results to HTTP. Put business rules in `src/lib/` services and shared request/response types in `src/lib/contracts/` ([ADR 0006](docs/adr/0006-routes-services-contracts.md)).

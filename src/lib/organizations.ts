@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { USER_ROLE } from "@/lib/domain-constants";
 import { normalizeEmail } from "@/lib/auth-validation";
 import { prisma } from "@/lib/prisma";
@@ -53,26 +54,36 @@ export async function cleanupOrganizationRetention(now = new Date(), batchSize =
     const days = organization.retentionDays!;
     const cutoff = new Date(now.getTime() - days * DAY_MS);
     const cutoffDay = calendarDayBefore(now, days);
+    const eligible: Prisma.UserWhereInput = {
+      organizationId: organization.id,
+      organization: { retentionDays: days },
+      role: USER_ROLE.LEARNER,
+      createdAt: { lt: cutoff },
+      updatedAt: { lt: cutoff },
+      managedLearners: { none: {} },
+      OR: [
+        { learner: null },
+        { learner: { OR: [{ lastActiveOn: null }, { lastActiveOn: { lt: cutoffDay } }], updatedAt: { lt: cutoff } } },
+      ],
+    };
     const candidates = await prisma.user.findMany({
-      where: {
-        organizationId: organization.id,
-        role: USER_ROLE.LEARNER,
-        createdAt: { lt: cutoff },
-        updatedAt: { lt: cutoff },
-        managedLearners: { none: {} },
-        OR: [
-          { learner: null },
-          { learner: { OR: [{ lastActiveOn: null }, { lastActiveOn: { lt: cutoffDay } }], updatedAt: { lt: cutoff } } },
-        ],
-      },
+      where: eligible,
       orderBy: { id: "asc" },
       take: batchSize,
       select: { id: true },
     });
-    const removed = candidates.length
-      ? await prisma.user.deleteMany({ where: { id: { in: candidates.map(({ id }) => id) }, organizationId: organization.id, role: USER_ROLE.LEARNER } })
-      : { count: 0 };
-    deleted[organization.slug] = removed.count;
+    let removed = 0;
+    for (const { id } of candidates) {
+      removed += await prisma.$transaction(async (transaction) => {
+        // Lock the policy and account before the learner, without changing their activity timestamps.
+        await transaction.$executeRaw`UPDATE "Organization" SET "id" = "id" WHERE "id" = ${organization.id}`;
+        await transaction.$executeRaw`UPDATE "User" SET "id" = "id" WHERE "id" = ${id}`;
+        await transaction.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "userId" = ${id}`;
+        const result = await transaction.user.deleteMany({ where: { ...eligible, id } });
+        return result.count;
+      });
+    }
+    deleted[organization.slug] = removed;
   }
   return deleted;
 }

@@ -91,7 +91,6 @@ export type ClassroomDashboard = TeacherClassroomSummary & {
     progress: Record<string, { progress: number; target: number; completed: boolean; bestScore: number | null }>;
   }>;
   assignments: Array<AssignmentView & { completedCount: number }>;
-  // Class-wide topic results, shown only with enough attempts to avoid
-  // singling out one learner.
+  // Class-wide topic results require enough attempts and distinct learners.
   topics: Array<{ label: string; attempts: number; accuracy: number }>;
 };

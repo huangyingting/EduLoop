@@ -43,6 +43,7 @@ async function postChild(request: Request) {
     : null;
   if (parsed.data.knowledgeBand && !band) return apiMessageError("knowledgeBandEmpty", 400, "INVALID_REQUEST");
   const outcome = await createChildProfile(user, { displayName: parsed.data.displayName, knowledgeBandId: band?.id ?? null });
+  if (outcome.status === "CONFLICT") return apiMessageError("securityChanged", 409, "CONFLICT");
   if (outcome.status === "LIMIT_REACHED") return apiMessageError("childLimit", 409, "CONFLICT");
   return NextResponse.json(outcome.child, { status: 201 });
 }

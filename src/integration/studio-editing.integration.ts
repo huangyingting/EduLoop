@@ -8,7 +8,13 @@ import { PATCH as reviewRevision, POST as createRevision } from "@/app/api/studi
 import { importCatalog, type CatalogQuestion } from "@/lib/catalog-import";
 import { normalizeSourceQuestion } from "@/lib/content";
 import { prisma } from "@/lib/prisma";
+import { findAttemptQuestion, recordLearnerAttempt } from "@/lib/practice/attempts";
+import { gradeResponse } from "@/lib/practice/grading";
+import { storeCuratedAsset, setAssetStatus } from "@/lib/studio/asset-store";
 import { MAX_ASSET_BYTES } from "@/lib/studio/assets";
+import { addCuratedHint, setHintStatus } from "@/lib/studio/hints";
+import { createRevision as createRevisionRecord, reviewRevision as reviewRevisionRecord } from "@/lib/studio/revisions";
+import { USER_ROLE } from "@/lib/domain-constants";
 import { authCookie, createConsentingUser, currentConsent, integrationHeaders, jsonRequest } from "./fixtures";
 
 const prefix = "studio-editing";
@@ -112,6 +118,13 @@ describe("content studio editing", () => {
     expect(await prisma.practiceAttempt.findFirstOrThrow({ where: { learnerId: wasWrong, questionId } })).toMatchObject({ isCorrect: true, regradedAt: expect.any(Date) });
     expect(await prisma.practiceAttempt.findFirstOrThrow({ where: { learnerId: wasRight, questionId } })).toMatchObject({ isCorrect: false });
     expect(await prisma.learnerSubjectStat.findFirstOrThrow({ where: { learnerId: wasRight } })).toMatchObject({ correct: 0 });
+    const { subjectId } = await prisma.question.findUniqueOrThrow({ where: { id: questionId }, select: { subjectId: true } });
+    expect(await prisma.learnerTopicStat.findUnique({
+      where: { learnerId_subjectId_tagId: { learnerId: wasWrong, subjectId, tagId: topicId } },
+    })).toMatchObject({ attempts: 1, correct: 1 });
+    expect(await prisma.learnerTopicStat.findUnique({
+      where: { learnerId_subjectId_tagId: { learnerId: wasRight, subjectId, tagId: topicId } },
+    })).toMatchObject({ attempts: 1, correct: 0 });
     expect(await prisma.reviewItem.findUniqueOrThrow({ where: { learnerId_questionId: { learnerId: wasRight, questionId } } })).toMatchObject({ status: "ACTIVE" });
     expect(await prisma.questionTag.findMany({ where: { questionId, tag: { dimension: { key: "TOPIC" } } }, select: { tagId: true, source: true } }))
       .toEqual([{ tagId: topicId, source: "CURATED" }]);
@@ -138,6 +151,84 @@ describe("content studio editing", () => {
     const revisions = await prisma.questionRevision.findMany({ where: { questionId }, orderBy: { createdAt: "asc" }, select: { status: true } });
     expect(revisions.map(({ status }) => status)).toEqual(["SUPERSEDED", "APPROVED"]);
     delete process.env.CONTENT_REQUIRE_SECOND_APPROVER;
+  });
+
+  it.skipIf(!process.env.DATABASE_URL?.startsWith("postgres"))("waits for in-flight answers before applying a revision", async () => {
+    const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const revision = await createRevisionRecord({
+      questionId, stem: "Updated question", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+      answer: "B", correctLabels: ["B"], explanation: null, topicTagIds: null, reason: "Update question",
+    }, operator);
+    if (revision.status !== "CREATED") throw new Error("Could not create revision fixture.");
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: learnerIds[0] } });
+    let release!: () => void;
+    let ready!: (value: { pid: number; attemptId: string }) => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<{ pid: number; attemptId: string }>((resolve) => { ready = resolve; });
+    const answer = prisma.$transaction(async (transaction) => {
+      const [{ pid }] = await transaction.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+      await transaction.$queryRaw`SELECT "id" FROM "Question" WHERE "id" = ${questionId} FOR SHARE`;
+      const attempt = await transaction.practiceAttempt.create({
+        data: { learnerId: learner.id, questionId, response: "[]", isSelfAssessed: true },
+      });
+      ready({ pid, attemptId: attempt.id });
+      await gate;
+    }, { timeout: 20_000 });
+    const { pid, attemptId } = await started;
+    const review = reviewRevisionRecord(revision.revision.id, "APPROVE", operator, null);
+    let blocked = false;
+    try {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const rows = await prisma.$queryRaw<Array<{ blocked: boolean }>>`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (rows[0].blocked) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+    }
+    await answer;
+    expect((await review).status).toBe("APPLIED");
+    await prisma.practiceAttempt.delete({ where: { id: attemptId } });
+    expect(blocked).toBe(true);
+  }, 20_000);
+
+  it("does not record an answer against a stale question revision", async () => {
+    const question = await findAttemptQuestion(questionId);
+    if (!question) throw new Error("Missing question fixture.");
+    const grading = gradeResponse(question, ["B"]);
+    if (!grading.ok) throw new Error("Invalid grading fixture.");
+    const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const revision = await createRevisionRecord({
+      questionId, stem: "Updated question", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+      answer: "A", correctLabels: ["A"], explanation: null, topicTagIds: null, reason: "Update question",
+    }, operator);
+    if (revision.status !== "CREATED") throw new Error("Could not create revision fixture.");
+    expect((await reviewRevisionRecord(revision.revision.id, "APPROVE", operator, null)).status).toBe("APPLIED");
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId: learnerIds[0] } });
+    const before = await prisma.practiceAttempt.count({ where: { learnerId: learner.id, questionId } });
+    expect(await recordLearnerAttempt({
+      learnerId: learner.id, question, grading, input: { questionId, response: ["B"] },
+    })).toEqual({ status: "STALE_QUESTION" });
+    expect(await prisma.practiceAttempt.count({ where: { learnerId: learner.id, questionId } })).toBe(before);
+  });
+
+  it("removes obsolete topic statistics and rejects invalid topic revisions", async () => {
+    const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const input = {
+      questionId, stem: "Edited", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+      answer: "B", correctLabels: ["B"], explanation: null, reason: "Update topics",
+    };
+    expect(await createRevisionRecord({ ...input, topicTagIds: [topicId, topicId] }, operator)).toEqual({ status: "INVALID_TOPICS" });
+    const invalid = await createRevisionRecord({ ...input, topicTagIds: ["missing-topic"] }, operator);
+    if (invalid.status !== "CREATED") throw new Error("Could not create invalid revision fixture.");
+    expect(await reviewRevisionRecord(invalid.revision.id, "APPROVE", operator, null)).toEqual({ status: "INVALID_TOPICS" });
+    expect((await prisma.questionRevision.findUniqueOrThrow({ where: { id: invalid.revision.id } })).status).toBe("DRAFT");
+    const removed = await createRevisionRecord({ ...input, topicTagIds: [] }, operator);
+    if (removed.status !== "CREATED") throw new Error("Could not create revision fixture.");
+    expect((await reviewRevisionRecord(removed.revision.id, "APPROVE", operator, null)).status).toBe("APPLIED");
+    expect(await prisma.learnerTopicStat.count({ where: { tagId: topicId, learner: { userId: { in: learnerIds } } } })).toBe(0);
   });
 
   it("curates hints and keeps a rejected derived hint rejected across imports", async () => {
@@ -187,5 +278,45 @@ describe("content studio editing", () => {
 
     expect((await reviewAsset(jsonRequest("http://localhost/api/studio/assets", "PATCH", { assetId: asset.id, reviewStatus: "APPROVED" }, cookie))).status).toBe(200);
     expect(await prisma.questionAsset.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({ reviewStatus: "APPROVED", source: "CURATED" });
+  });
+
+  it("serializes concurrent approvals of revisions for the same question", async () => {
+    const first = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const second = { id: secondEditorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const input = {
+      questionId, stem: "Concurrent edit", options: [{ label: "A", content: "1" }, { label: "B", content: "2" }],
+      answer: "B", correctLabels: ["B"], explanation: null, topicTagIds: null, reason: "Concurrent edits",
+    };
+    const one = await createRevisionRecord(input, first);
+    const two = await createRevisionRecord(input, second);
+    if (one.status !== "CREATED" || two.status !== "CREATED") throw new Error("Could not create revision fixtures.");
+    const outcomes = await Promise.all([
+      reviewRevisionRecord(one.revision.id, "APPROVE", first, null),
+      reviewRevisionRecord(two.revision.id, "APPROVE", second, null),
+    ]);
+    expect(outcomes.map(({ status }) => status)).toEqual(["APPLIED", "APPLIED"]);
+    const approved = await prisma.questionRevision.findMany({ where: { questionId, status: "APPROVED" }, select: { id: true } });
+    const question = await prisma.question.findUniqueOrThrow({ where: { id: questionId }, select: { revisionId: true } });
+    expect(approved).toEqual([{ id: question.revisionId }]);
+  });
+
+  it("rejects all editorial writes after an operator loses their role", async () => {
+    const operator = { id: editorId, sessionVersion: 0, role: USER_ROLE.CONTENT_EDITOR };
+    const hint = await prisma.questionHint.findFirstOrThrow({ where: { questionId } });
+    const asset = await prisma.questionAsset.findFirstOrThrow({ where: { questionId } });
+    const before = await prisma.questionRevision.count({ where: { questionId } });
+    await prisma.user.update({ where: { id: editorId }, data: { role: USER_ROLE.LEARNER } });
+
+    expect(await addCuratedHint(operator, questionId, "A new hint")).toEqual({ status: "SECURITY_CONFLICT" });
+    expect(await setHintStatus(operator, hint.id, "REJECTED")).toBe("SECURITY_CONFLICT");
+    expect(await storeCuratedAsset(operator, {
+      questionId, role: "STEM", altText: "Diagram", bytes: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 1]),
+    })).toEqual({ status: "SECURITY_CONFLICT" });
+    expect(await setAssetStatus(operator, asset.id, "DRAFT")).toBe("SECURITY_CONFLICT");
+    expect(await createRevisionRecord({
+      questionId, stem: "Edited", options: [], answer: "Answer", correctLabels: [], explanation: null, topicTagIds: null, reason: "Correction",
+    }, operator)).toEqual({ status: "SECURITY_CONFLICT" });
+    expect(await prisma.questionRevision.count({ where: { questionId } })).toBe(before);
+    expect((await prisma.questionAsset.findUniqueOrThrow({ where: { id: asset.id } })).reviewStatus).toBe("APPROVED");
   });
 });

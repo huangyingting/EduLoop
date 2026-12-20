@@ -1,10 +1,11 @@
 import { NextRequest } from "next/server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as listContests } from "@/app/api/contests/route";
 import { GET as getContestSession, PATCH as saveContestAnswers } from "@/app/api/contests/session/route";
 import { POST as startContest } from "@/app/api/contests/start/route";
 import { POST as submitContest } from "@/app/api/contests/submit/route";
 import { invalidateCatalogCache } from "@/lib/catalog-cache";
+import * as attempts from "@/lib/practice/attempts";
 import { prisma } from "@/lib/prisma";
 import {
   authCookie,
@@ -88,6 +89,20 @@ describe("AMC contest mode", () => {
     }, cookie));
     expect(await saved.json()).toEqual({ answers: { 1: "B", 2: "A", 3: "C" } });
     await saveContestAnswers(jsonRequest("http://localhost/api/contests/session", "PATCH", { sessionId, answers: { 3: null } }, cookie));
+
+    const original = attempts.findAttemptQuestion;
+    const stale = vi.spyOn(attempts, "findAttemptQuestion").mockImplementationOnce(async (questionId) => {
+      const question = await original(questionId);
+      await prisma.question.update({ where: { id: questionId }, data: { updatedAt: new Date("2000-01-01T00:00:00.000Z") } });
+      return question;
+    });
+    try {
+      const retry = await submitContest(jsonRequest("http://localhost/api/contests/submit", "POST", { sessionId }, cookie));
+      expect(retry.status).toBe(409);
+      expect(await prisma.practiceAttempt.count({ where: { contestSessionId: sessionId } })).toBe(0);
+    } finally {
+      stale.mockRestore();
+    }
 
     const submitted = await submitContest(jsonRequest("http://localhost/api/contests/submit", "POST", { sessionId }, cookie));
     expect(submitted.status).toBe(200);

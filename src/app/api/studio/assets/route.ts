@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { apiError, apiHandler, enforceRateLimit, readFormDataBody, readJsonBody } from "@/lib/api";
+import { apiError, apiMessageError, apiHandler, enforceRateLimit, readFormDataBody, readJsonBody } from "@/lib/api";
 import { isSameOriginRequest } from "@/lib/auth-validation";
 import { contentOperatorForRequest } from "@/lib/content-operator";
 import { ASSET_REVIEW_STATUS } from "@/lib/domain-constants";
@@ -32,7 +32,8 @@ async function postAsset(request: Request) {
     return apiError("Invalid asset upload", 400, "INVALID_REQUEST");
   }
   if (file.size > MAX_ASSET_BYTES) return apiError("Upload too large", 413, "PAYLOAD_TOO_LARGE", { maxBytes: MAX_ASSET_BYTES });
-  const outcome = await storeCuratedAsset({ questionId, role, altText, bytes: new Uint8Array(await file.arrayBuffer()) });
+  const outcome = await storeCuratedAsset(operator.user, { questionId, role, altText, bytes: new Uint8Array(await file.arrayBuffer()) });
+  if (outcome.status === "SECURITY_CONFLICT") return apiMessageError("operatorSecurityChanged", 409, "CONFLICT");
   if (outcome.status === "UNSUPPORTED_TYPE") return apiError("Only PNG, JPEG, or WebP images are accepted", 400, "INVALID_REQUEST");
   if (outcome.status === "NOT_FOUND") return apiError("Question not found", 404, "NOT_FOUND");
   return NextResponse.json(outcome.asset, { status: 201 });
@@ -46,9 +47,11 @@ async function patchAsset(request: Request) {
   if (!body.ok) return body.response;
   const parsed = reviewSchema.safeParse(body.value);
   if (!parsed.success) return apiError("Invalid asset review", 400, "INVALID_REQUEST");
-  return await setAssetStatus(parsed.data.assetId, parsed.data.reviewStatus)
-    ? NextResponse.json({ updated: true })
-    : apiError("Asset not found", 404, "NOT_FOUND");
+  const limited = await enforceRateLimit(request, "studio-asset-reviews", { identity: operator.user.id, identityLimit: 60 }, 10 * 60_000);
+  if (limited) return limited;
+  const outcome = await setAssetStatus(operator.user, parsed.data.assetId, parsed.data.reviewStatus);
+  if (outcome === "SECURITY_CONFLICT") return apiMessageError("operatorSecurityChanged", 409, "CONFLICT");
+  return outcome === "UPDATED" ? NextResponse.json({ updated: true }) : apiError("Asset not found", 404, "NOT_FOUND");
 }
 
 export const POST = apiHandler("POST /api/studio/assets", postAsset);

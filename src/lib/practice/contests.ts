@@ -128,7 +128,8 @@ export async function startContest(learnerId: string, paperKey: string, now = ne
   if (active) {
     if (active.deadlineAt.getTime() + DEADLINE_GRACE_MS < now.getTime()) {
       // An expired paper is graded with whatever was saved before starting anew.
-      await submitContest(learnerId, active.id, now);
+      const submitted = await submitContest(learnerId, active.id, now);
+      if (submitted.status === "RETRY") return { status: "OTHER_ACTIVE", sessionId: active.id, paperKey: active.paperKey };
     } else if (active.paperKey === paperKey) {
       return { status: "RESUMED", view: await sessionView(active) };
     } else {
@@ -215,6 +216,7 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
       input: { questionId: question.id, response: [response], clientAttemptId: `contest-${session.id}-${slot.problemNumber}` },
       now,
     });
+    if (recorded.status === "STALE_QUESTION") return { status: "RETRY" as const };
     results.push(recorded.status === "RECORDED" ? recorded.result.isCorrect : null);
   }
 

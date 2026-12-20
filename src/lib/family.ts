@@ -22,7 +22,13 @@ export function activeLearnerSelection(request: Request) {
   const cookies = request.headers.get("cookie") ?? "";
   for (const part of cookies.split(";")) {
     const [name, ...value] = part.trim().split("=");
-    if (name === ACTIVE_LEARNER_COOKIE) return decodeURIComponent(value.join("="));
+    if (name === ACTIVE_LEARNER_COOKIE) {
+      try {
+        return decodeURIComponent(value.join("="));
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }
@@ -79,8 +85,10 @@ export async function familyOverview(request: Request, user: AccountUser) {
   };
 }
 
-export async function createChildProfile(user: AccountUser, input: { displayName: string; knowledgeBandId: string | null }) {
+export async function createChildProfile(user: AccountUser & { sessionVersion: number }, input: { displayName: string; knowledgeBandId: string | null }) {
   return prisma.$transaction(async (transaction) => {
+    const claimed = await claimAuthenticatedSecurityState(transaction, { userId: user.id, sessionVersion: user.sessionVersion });
+    if (!claimed) return { status: "CONFLICT" as const };
     const existing = await transaction.learnerProfile.count({ where: { guardianUserId: user.id } });
     if (existing >= MAX_CHILD_PROFILES) return { status: "LIMIT_REACHED" as const };
     const child = await transaction.learnerProfile.create({

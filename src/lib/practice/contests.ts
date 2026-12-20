@@ -198,13 +198,11 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
   const answers = parseAnswers(session.answersJson);
   const learner = await prisma.learnerProfile.findUnique({ where: { id: learnerId }, select: { timeZone: true } });
   const slots = await prisma.contestPaperSlot.findMany({ where: { paperKey: session.paperKey }, orderBy: { problemNumber: "asc" } });
-  const results: Array<boolean | null> = [];
   for (const slot of slots) {
     const response = answers[String(slot.problemNumber)];
     const question = response ? await findAttemptQuestion(slot.questionId) : null;
     const grading = question ? gradeResponse(question, [response]) : null;
     if (!question || !grading?.ok) {
-      results.push(null);
       continue;
     }
     const recorded = await recordLearnerAttempt({
@@ -217,21 +215,28 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
       now,
     });
     if (recorded.status === "STALE_QUESTION") return { status: "RETRY" as const };
-    results.push(recorded.status === "RECORDED" ? recorded.result.isCorrect : null);
   }
 
-  const score = contestScore(session.paper.level as Level, results);
-  await prisma.contestSession.updateMany({
-    where: { id: session.id, status: CONTEST_SESSION_STATUS.SUBMITTING },
-    data: {
-      status: CONTEST_SESSION_STATUS.SUBMITTED,
-      activeKey: null,
-      submittedAt: now,
-      score: score.score,
-      correctCount: score.correct,
-      blankCount: score.blank,
-      wrongCount: score.wrong,
-    },
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
+    const attempts = await transaction.practiceAttempt.findMany({
+      where: { contestSessionId: session.id },
+      select: { clientAttemptId: true, isCorrect: true },
+    });
+    const byKey = new Map(attempts.map((attempt) => [attempt.clientAttemptId, attempt.isCorrect]));
+    const score = contestScore(session.paper.level as Level, slots.map((slot) => byKey.get(`contest-${session.id}-${slot.problemNumber}`) ?? null));
+    await transaction.contestSession.updateMany({
+      where: { id: session.id, status: CONTEST_SESSION_STATUS.SUBMITTING },
+      data: {
+        status: CONTEST_SESSION_STATUS.SUBMITTED,
+        activeKey: null,
+        submittedAt: now,
+        score: score.score,
+        correctCount: score.correct,
+        blankCount: score.blank,
+        wrongCount: score.wrong,
+      },
+    });
   });
   return { status: "GRADED" as const, result: await contestResult(learnerId, sessionId) };
 }
@@ -239,7 +244,7 @@ export async function submitContest(learnerId: string, sessionId: string, now = 
 export async function contestResult(learnerId: string, sessionId: string): Promise<ContestResultView | null> {
   const session = await prisma.contestSession.findFirst({
     where: { id: sessionId, learnerId, status: CONTEST_SESSION_STATUS.SUBMITTED },
-    include: { paper: true },
+    include: { paper: true, attempts: { select: { clientAttemptId: true, isCorrect: true } } },
   });
   if (!session) return null;
   const answers = parseAnswers(session.answersJson);
@@ -257,10 +262,11 @@ export async function contestResult(learnerId: string, sessionId: string): Promi
     },
   });
   const topics = new Map<string, { label: string; correct: number; total: number }>();
+  const attempts = new Map(session.attempts.map((attempt) => [attempt.clientAttemptId, attempt.isCorrect]));
   const problems = slots.map(({ problemNumber, question }) => {
     const response = answers[String(problemNumber)] ?? null;
     const correctLabels = correctLabelsFor(question);
-    const isCorrect = response ? correctLabels.includes(response) && correctLabels.length === 1 : null;
+    const isCorrect = attempts.get(`contest-${session.id}-${problemNumber}`) ?? null;
     const labels = question.tags.map(({ tag }) => tag.label);
     for (const label of labels) {
       const topic = topics.get(label) ?? { label, correct: 0, total: 0 };

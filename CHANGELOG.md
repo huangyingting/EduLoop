@@ -28,6 +28,7 @@ Work from the production-readiness improvement plan (#49).
 
 ### Changed
 
+- Development and Dependabot pull requests target `dev`; successful `main` CI publishes a tagged GitHub release.
 - Route handlers delegate to practice services; request and response contracts are shared with the client; persisted status values come from one module enforced by lint (#36).
 - The practice player is a tested state machine with focused hooks and components (#37).
 - Selection prefers unseen questions and targets difficulty to the learner's rating in adaptive mode (#42).

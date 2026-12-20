@@ -5,7 +5,7 @@ name: Content
 # validates JSON schemas and verifies the seeded catalog counts.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - "data/**"
       - "public/question-assets/**"

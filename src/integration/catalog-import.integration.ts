@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CatalogImportRefused, importCatalog, type CatalogQuestion } from "@/lib/catalog-import";
 import { normalizeSourceQuestion } from "@/lib/content";
+import { contestResult, saveContestAnswers, submitContest } from "@/lib/practice/contests";
 import { prisma } from "@/lib/prisma";
 
 const sourceFile = "catalog-import-integration.json";
@@ -59,6 +60,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await prisma.user.deleteMany({ where: { id: userId } });
+  await prisma.contestPaper.deleteMany({ where: { key: "2098-amc-10a" } });
   await prisma.question.deleteMany({ where: { sourceFile } });
   await prisma.tag.deleteMany({ where: { id: { notIn: [...preexistingTagIds] }, questions: { none: {} } } });
   await prisma.tagDimension.deleteMany({ where: { id: { in: createdDimensionIds } } });
@@ -75,8 +77,24 @@ describe("catalog import lifecycle", () => {
 
     const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
     const removedId = questionIds[1];
+    const paperKey = "2098-amc-10a";
+    await prisma.contestPaper.create({ data: {
+      key: paperKey, year: 2098, contest: "AMC 10A", level: "AMC-10", questionCount: 2, durationMinutes: 75,
+      slots: { create: [{ questionId: questionIds[0], problemNumber: 1 }, { questionId: removedId, problemNumber: 2 }] },
+    } });
+    const submitted = await prisma.contestSession.create({ data: {
+      learnerId: learner.id, paperKey, status: "SUBMITTED", answersJson: "{\"1\":\"B\",\"2\":\"A\"}",
+      deadlineAt: new Date(), score: 6, correctCount: 1, wrongCount: 1, blankCount: 0,
+    } });
+    const active = await prisma.contestSession.create({ data: {
+      learnerId: learner.id, paperKey, activeKey: learner.id, answersJson: "{\"1\":\"B\",\"2\":\"A\"}", deadlineAt: new Date(Date.now() + 60_000),
+    } });
+    const submitting = await prisma.contestSession.create({ data: {
+      learnerId: learner.id, paperKey, status: "SUBMITTING", answersJson: "{\"1\":\"B\",\"2\":\"A\"}", deadlineAt: new Date(),
+    } });
     await prisma.practiceAttempt.create({ data: {
-      learnerId: learner.id, questionId: removedId, response: "[\"A\"]", isCorrect: false, earnedXp: 2,
+      learnerId: learner.id, questionId: removedId, contestSessionId: submitted.id, clientAttemptId: `contest-${submitted.id}-2`,
+      response: "[\"A\"]", isCorrect: false, earnedXp: 2,
     } });
     await prisma.reviewItem.create({ data: {
       learnerId: learner.id, questionId: removedId, lastAttemptAt: new Date(),
@@ -87,7 +105,8 @@ describe("catalog import lifecycle", () => {
     } });
     await prisma.contentReviewAction.create({ data: { reportId: report.id, action: "NOTE" } });
     await prisma.practiceAttempt.create({ data: {
-      learnerId: learner.id, questionId: questionIds[0], response: "[\"B\"]", isCorrect: true, earnedXp: 5,
+      learnerId: learner.id, questionId: questionIds[0], contestSessionId: submitted.id, clientAttemptId: `contest-${submitted.id}-1`,
+      response: "[\"B\"]", isCorrect: true, earnedXp: 5,
     } });
     // Counters that still include the removed question's attempt.
     await prisma.learnerProfile.update({ where: { id: learner.id }, data: { xp: 7, totalAttempts: 2 } });
@@ -113,11 +132,22 @@ describe("catalog import lifecycle", () => {
       .toEqual([{ attempts: 1, correct: 1, earnedXp: 5 }]);
     expect(await prisma.learnerSubjectStat.findMany({ where: { learnerId: learner.id }, select: { attempts: true, correct: true } }))
       .toEqual([{ attempts: 1, correct: 1 }]);
-    await prisma.practiceAttempt.deleteMany({ where: { learnerId: learner.id } });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: submitted.id } }))
+      .toMatchObject({ answersJson: "{\"1\":\"B\"}", score: 7.5, correctCount: 1, wrongCount: 0, blankCount: 1 });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: active.id } })).toMatchObject({ answersJson: "{\"1\":\"B\"}" });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: submitting.id } })).toMatchObject({ answersJson: "{\"1\":\"B\"}" });
+    expect(await saveContestAnswers(learner.id, active.id, { 2: "A" })).toEqual({ status: "SAVED", answers: { 1: "B" } });
+    expect(await submitContest(learner.id, submitting.id)).toMatchObject({
+      status: "GRADED", result: { score: 7.5, correct: 1, wrong: 0, blank: 1 },
+    });
 
     const restored = await importCatalog(prisma, catalog(questionIds), scope);
     expect(restored).toMatchObject({ created: 1, deleted: 0, unchanged: 7 });
     expect(await prisma.question.findUniqueOrThrow({ where: { id: removedId } })).toMatchObject({ status: "PUBLISHED" });
+    await prisma.contestPaperSlot.create({ data: { paperKey, problemNumber: 2, questionId: removedId } });
+    expect((await contestResult(learner.id, submitted.id))?.problems[1]).toMatchObject({ response: null, isCorrect: null });
+    await prisma.practiceAttempt.deleteMany({ where: { learnerId: learner.id } });
+    await prisma.contestPaper.delete({ where: { key: paperKey } });
   });
 
   it("skips an unchanged catalog and rewrites only changed questions", async () => {

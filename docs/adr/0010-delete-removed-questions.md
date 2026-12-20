@@ -11,6 +11,7 @@
 ## Decision
 
 - The import deletes stored questions whose source ID is no longer in the source. Their attempts are deleted first and the affected learners' XP, level, attempt totals, daily activity, session totals, and subject and topic statistics are rebuilt from the attempts that remain; review items, saved entries, reports and moderation actions, translations, hints, options, tags, assets, contest slots, and studio revisions cascade.
+- Contest answers for removed slots are erased, and submitted scores treat those slots as blank under the paper's scoring rules. The paper's original maximum and question count remain unchanged.
 - The mass-deletion guard stays: more than 5 questions or 1% of the stored catalog needs `--allow-delete=<count>` or `CATALOG_ALLOW_DELETE`, and an empty source is refused.
 - `supersededSourceIds`, `retiredAt`, `supersededById`, the `RETIRED` status, and `npm run learners:audit` are removed. `CatalogRelease` records a `deleted` count.
 - Content hashes, incremental writes, and release tracking from ADR 0005 are unchanged.

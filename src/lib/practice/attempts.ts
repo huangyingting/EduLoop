@@ -132,6 +132,7 @@ export async function recordLearnerAttempt(params: {
   input: AttemptRequest;
   // Internal link for answers submitted as part of a timed contest paper.
   contestSessionId?: string;
+  contestAnswersJson?: string;
   now?: Date;
 }): Promise<RecordedAttempt> {
   const { learnerId, question, input } = params;
@@ -164,6 +165,19 @@ export async function recordLearnerAttempt(params: {
         where: { learnerId_questionId: { learnerId, questionId: question.id } },
       }) : null;
 
+      const currentQuestion = await transaction.question.findFirst({
+        where: { id: question.id, status: QUESTION_STATUS.PUBLISHED },
+        select: { updatedAt: true, revisionId: true },
+      });
+      if (!currentQuestion || currentQuestion.revisionId !== question.revisionId
+        || currentQuestion.updatedAt.getTime() !== question.updatedAt.getTime()) throw new StaleQuestion();
+      if (params.contestSessionId && params.contestAnswersJson !== undefined) {
+        const contest = await transaction.contestSession.findFirst({
+          where: { id: params.contestSessionId, learnerId, answersJson: params.contestAnswersJson },
+          select: { id: true },
+        });
+        if (!contest) throw new StaleQuestion();
+      }
       const attempt = await transaction.practiceAttempt.create({ data: {
         clientAttemptId: input.clientAttemptId,
         learnerId,
@@ -177,12 +191,6 @@ export async function recordLearnerAttempt(params: {
         hintsUsed,
         earnedXp,
       } });
-      const currentQuestion = await transaction.question.findFirst({
-        where: { id: question.id, status: QUESTION_STATUS.PUBLISHED },
-        select: { updatedAt: true, revisionId: true },
-      });
-      if (!currentQuestion || currentQuestion.revisionId !== question.revisionId
-        || currentQuestion.updatedAt.getTime() !== question.updatedAt.getTime()) throw new StaleQuestion();
       let updatedLearner = await transaction.learnerProfile.update({
         where: { id: learnerId },
         data: {

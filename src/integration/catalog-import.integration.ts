@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CatalogImportRefused, importCatalog, type CatalogQuestion } from "@/lib/catalog-import";
 import { normalizeSourceQuestion } from "@/lib/content";
+import { findAttemptQuestion, recordLearnerAttempt } from "@/lib/practice/attempts";
 import { contestResult, saveContestAnswers, submitContest } from "@/lib/practice/contests";
+import { gradeResponse } from "@/lib/practice/grading";
 import { prisma } from "@/lib/prisma";
 
 const sourceFile = "catalog-import-integration.json";
@@ -60,13 +62,13 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await prisma.user.deleteMany({ where: { id: userId } });
-  await prisma.contestPaper.deleteMany({ where: { key: "2098-amc-10a" } });
+  await prisma.contestPaper.deleteMany({ where: { key: { in: ["2098-amc-10a", "2098-amc-12b"] } } });
   await prisma.question.deleteMany({ where: { sourceFile } });
   await prisma.tag.deleteMany({ where: { id: { notIn: [...preexistingTagIds] }, questions: { none: {} } } });
   await prisma.tagDimension.deleteMany({ where: { id: { in: createdDimensionIds } } });
   await prisma.grade.deleteMany({ where: { slug: "catalog-import-grade-7" } });
   await prisma.gradeBand.deleteMany({ where: { slug: "catalog-import-middle" } });
-  await prisma.subject.deleteMany({ where: { slug: "catalog-import-math" } });
+  await prisma.subject.deleteMany({ where: { slug: { in: ["catalog-import-math", "catalog-import-secondary"] } } });
   await prisma.$disconnect();
 });
 
@@ -204,6 +206,186 @@ describe("catalog import lifecycle", () => {
     expect(await prisma.contestPaperSlot.count({ where: { paperKey: "2098-amc-12b" } })).toBe(0);
     await prisma.contestPaper.delete({ where: { key: "2098-amc-12b" } });
   });
+
+  it("refuses to remap contest slots with existing sessions", async () => {
+    const [first, second] = questionIds;
+    const slot = (problemNumber: number) => ({ paperKey: "2098-amc-12b", year: 2098, contest: "AMC 12B", level: "AMC-12" as const, problemNumber });
+    const withSlots = (firstNumber: number) => questionIds.map((id) => (
+      id === first ? { ...catalogQuestion(id), paperSlots: [slot(firstNumber)] }
+        : id === second ? { ...catalogQuestion(id), paperSlots: [slot(2)] } : catalogQuestion(id)
+    ));
+    await importCatalog(prisma, withSlots(1), scope);
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
+    const session = await prisma.contestSession.create({ data: {
+      learnerId: learner.id, paperKey: "2098-amc-12b", answersJson: "{\"1\":\"B\"}", deadlineAt: new Date(),
+    } });
+    const textOnly = withSlots(1).map((question) => question.id === first ? { ...question, stem: "Updated text" } : question);
+    await expect(importCatalog(prisma, textOnly, scope)).resolves.toMatchObject({ updated: 1 });
+    const addedSlot = withSlots(1).map((question) => question.id === questionIds[2] ? { ...question, paperSlots: [slot(3)] } : question);
+    await expect(importCatalog(prisma, addedSlot, scope)).rejects.toThrow(CatalogImportRefused);
+    await expect(importCatalog(prisma, withSlots(3), { ...scope, dryRun: true })).rejects.toThrow(CatalogImportRefused);
+    await expect(importCatalog(prisma, withSlots(3), scope)).rejects.toThrow(CatalogImportRefused);
+    expect(await prisma.contestPaperSlot.findFirstOrThrow({ where: { paperKey: "2098-amc-12b", questionId: first } }))
+      .toMatchObject({ problemNumber: 1 });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: session.id } })).toMatchObject({ answersJson: "{\"1\":\"B\"}" });
+    await prisma.contestSession.delete({ where: { id: session.id } });
+    await importCatalog(prisma, withSlots(3), scope);
+    await importCatalog(prisma, catalog(questionIds), scope);
+    await prisma.contestPaper.delete({ where: { key: "2098-amc-12b" } });
+  });
+
+  it("regrades learner and contest results when an imported answer key changes", async () => {
+    const id = questionIds[0];
+    const paperKey = "2098-amc-12b";
+    const slot = { paperKey, year: 2098, contest: "AMC 12B", level: "AMC-12" as const, problemNumber: 1 };
+    const withAnswer = (answer: string) => questionIds.map((questionId) => (
+      questionId === id ? { ...catalogQuestion(id), answer, correctAnswer: JSON.stringify([answer]), paperSlots: [slot] } : catalogQuestion(questionId)
+    ));
+    await importCatalog(prisma, withAnswer("B"), scope);
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
+    const session = await prisma.contestSession.create({ data: {
+      learnerId: learner.id, paperKey, status: "SUBMITTED", answersJson: "{\"1\":\"B\"}", deadlineAt: new Date(),
+      score: 42, correctCount: 1, blankCount: 24, wrongCount: 0,
+    } });
+    const question = await findAttemptQuestion(id);
+    if (!question) throw new Error("Missing question.");
+    const grading = gradeResponse(question, ["B"]);
+    if (!grading.ok) throw new Error("Invalid response.");
+    await recordLearnerAttempt({
+      learnerId: learner.id, question, grading, contestSessionId: session.id,
+      input: { questionId: id, response: ["B"], clientAttemptId: `contest-${session.id}-1` },
+    });
+    await importCatalog(prisma, withAnswer("A"), scope);
+    expect(await prisma.practiceAttempt.findFirstOrThrow({ where: { contestSessionId: session.id } })).toMatchObject({ isCorrect: false });
+    expect(await prisma.contestSession.findUniqueOrThrow({ where: { id: session.id } }))
+      .toMatchObject({ score: 36, correctCount: 0, wrongCount: 1, blankCount: 24 });
+    expect(await prisma.learnerSubjectStat.findUniqueOrThrow({
+      where: { learnerId_subjectId: { learnerId: learner.id, subjectId: question.subjectId } },
+    })).toMatchObject({ attempts: 1, correct: 0 });
+    const selfAssessed = withAnswer("A").map((item) => item.id === id ? { ...item, isAutoGradable: false, correctAnswer: null } : item);
+    await expect(importCatalog(prisma, selfAssessed, { ...scope, dryRun: true })).rejects.toThrow(CatalogImportRefused);
+    await expect(importCatalog(prisma, selfAssessed, scope)).rejects.toThrow(CatalogImportRefused);
+    expect(await prisma.question.findUniqueOrThrow({ where: { id } })).toMatchObject({ correctAnswer: "[\"A\"]" });
+    await prisma.practiceAttempt.deleteMany({ where: { contestSessionId: session.id } });
+    await prisma.contestSession.delete({ where: { id: session.id } });
+    await expect(importCatalog(prisma, selfAssessed, scope)).resolves.toMatchObject({ updated: 1 });
+    await prisma.contestPaper.delete({ where: { key: paperKey } });
+    await importCatalog(prisma, catalog(questionIds), scope);
+  });
+
+  it("rebuilds learner statistics when imported subjects and topics change", async () => {
+    const id = questionIds[0];
+    const secondary = await prisma.subject.create({ data: {
+      slug: "catalog-import-secondary", name: "Import secondary", icon: "∑", color: "#6c5ce7",
+    } });
+    const topic = { dimension: "TOPIC" as const, slug: "catalog-import-topic", label: "Import topic", confidence: 1, source: "IMPORT" as const };
+    const metadata = (subject: string, tagged: boolean) => questionIds.map((questionId) => (
+      questionId === id ? { ...catalogQuestion(id), subjectName: subject, tags: tagged ? [topic] : [] } : catalogQuestion(questionId)
+    ));
+    await importCatalog(prisma, metadata(subjectName, false), scope);
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
+    const question = await findAttemptQuestion(id);
+    if (!question) throw new Error("Missing question.");
+    const grading = gradeResponse(question, ["B"]);
+    if (!grading.ok) throw new Error("Invalid response.");
+    await recordLearnerAttempt({ learnerId: learner.id, question, grading, input: { questionId: id, response: ["B"] } });
+    await importCatalog(prisma, metadata(secondary.name, true), scope);
+    expect(await prisma.learnerSubjectStat.findMany({ where: { learnerId: learner.id }, select: { subjectId: true, attempts: true, correct: true } }))
+      .toEqual([{ subjectId: secondary.id, attempts: 1, correct: 1 }]);
+    expect(await prisma.learnerTopicStat.findMany({ where: { learnerId: learner.id }, select: { subjectId: true, attempts: true, correct: true } }))
+      .toEqual([{ subjectId: secondary.id, attempts: 1, correct: 1 }]);
+    await importCatalog(prisma, metadata(subjectName, false), scope);
+    expect(await prisma.learnerTopicStat.count({ where: { learnerId: learner.id } })).toBe(0);
+    await prisma.practiceAttempt.deleteMany({ where: { learnerId: learner.id, questionId: id } });
+    await prisma.subject.delete({ where: { id: secondary.id } });
+    await importCatalog(prisma, catalog(questionIds), scope);
+  });
+
+  it.skipIf(!process.env.DATABASE_URL?.startsWith("postgres"))("includes in-flight attempts when an imported key changes", async () => {
+    const id = questionIds[0];
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
+    let release!: () => void;
+    let ready!: (pid: number) => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<number>((resolve) => { ready = resolve; });
+    const attempt = prisma.$transaction(async (transaction) => {
+      const [{ pid }] = await transaction.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+      await transaction.$queryRaw`SELECT "id" FROM "Question" WHERE "id" = ${id} FOR SHARE`;
+      await transaction.practiceAttempt.create({ data: {
+        learnerId: learner.id, questionId: id, response: "[\"B\"]", isCorrect: true,
+      } });
+      ready(pid);
+      await gate;
+    }, { timeout: 20_000 });
+    const pid = await started;
+    const edited = catalog(questionIds).map((question) => question.id === id
+      ? { ...question, answer: "A", correctAnswer: "[\"A\"]" } : question);
+    const imported = importCatalog(prisma, edited, scope);
+    let blocked = false;
+    try {
+      for (let index = 0; index < 100; index += 1) {
+        const [row] = await prisma.$queryRaw<Array<{ blocked: boolean }>>`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (row.blocked) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+    }
+    await attempt;
+    await imported;
+    expect(blocked).toBe(true);
+    expect(await prisma.practiceAttempt.findFirstOrThrow({ where: { learnerId: learner.id, questionId: id } }))
+      .toMatchObject({ isCorrect: false });
+    await prisma.practiceAttempt.deleteMany({ where: { learnerId: learner.id, questionId: id } });
+    await importCatalog(prisma, catalog(questionIds), scope);
+  }, 20_000);
+
+  it.skipIf(!process.env.DATABASE_URL?.startsWith("postgres"))("locks removed questions before learners while regrading", async () => {
+    const [editedId, removedId] = questionIds;
+    const learner = await prisma.learnerProfile.findUniqueOrThrow({ where: { userId } });
+    await prisma.practiceAttempt.create({ data: {
+      learnerId: learner.id, questionId: editedId, response: "[\"B\"]", isCorrect: true,
+    } });
+    let release!: () => void;
+    let ready!: (pid: number) => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<number>((resolve) => { ready = resolve; });
+    const attempt = prisma.$transaction(async (transaction) => {
+      const [{ pid }] = await transaction.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+      await transaction.$queryRaw`SELECT "id" FROM "Question" WHERE "id" = ${removedId} FOR SHARE`;
+      ready(pid);
+      await gate;
+      await transaction.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learner.id}`;
+      await transaction.practiceAttempt.create({ data: {
+        learnerId: learner.id, questionId: removedId, response: "[\"B\"]", isCorrect: true,
+      } });
+    }, { timeout: 20_000 });
+    const pid = await started;
+    const edited = catalog(questionIds.filter((id) => id !== removedId)).map((question) => question.id === editedId
+      ? { ...question, answer: "A", correctAnswer: "[\"A\"]" } : question);
+    const imported = importCatalog(prisma, edited, scope);
+    let blocked = false;
+    try {
+      for (let index = 0; index < 100; index += 1) {
+        const [row] = await prisma.$queryRaw<Array<{ blocked: boolean }>>`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (row.blocked) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+    }
+    await Promise.all([attempt, imported]);
+    expect(blocked).toBe(true);
+    expect(await prisma.question.findUnique({ where: { id: removedId } })).toBeNull();
+    expect(await prisma.practiceAttempt.findFirstOrThrow({ where: { learnerId: learner.id, questionId: editedId } }))
+      .toMatchObject({ isCorrect: false });
+    await prisma.practiceAttempt.deleteMany({ where: { learnerId: learner.id, questionId: editedId } });
+    await importCatalog(prisma, catalog(questionIds), scope);
+  }, 20_000);
 
   it("rolls back every write when an import fails partway through", async () => {
     const broken = catalog(questionIds).map((question, index) => (

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import type { Prisma, PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { CONTEST_RULES, type ContestSlot } from "@/lib/contest-papers";
 import type { NormalizedTag, normalizeSourceQuestion } from "@/lib/content";
-import { removeQuestionHistory } from "@/lib/practice/history-removal";
+import { lockLearners, reconcileLearnerHistory, removeQuestionHistory } from "@/lib/practice/history-removal";
 import { applyRevision } from "@/lib/studio/apply-revision";
+import { regradeQuestionAttempts } from "@/lib/studio/regrade";
 import { HINT_SOURCE, HINT_STATUS, TAG_SOURCE } from "@/lib/domain-constants";
 
 export type CatalogQuestion = ReturnType<typeof normalizeSourceQuestion>;
@@ -115,6 +116,69 @@ function chunks<T>(items: T[], size: number) {
   return result;
 }
 
+async function assertContestSlotsSafe(
+  client: Prisma.TransactionClient,
+  created: CatalogQuestion[],
+  changed: CatalogQuestion[],
+  lock: boolean,
+  removedIds: string[] = [],
+) {
+  const ids = changed.map(({ id }) => id).sort();
+  if (lock) {
+    const lockIds = [...new Set([...ids, ...removedIds])].sort();
+    for (const batch of chunks(lockIds, 200)) {
+      if (process.env.DATABASE_URL?.startsWith("postgres")) {
+        await client.$queryRaw`SELECT "id" FROM "Question" WHERE "id" IN (${Prisma.join(batch)}) ORDER BY "id" FOR UPDATE`;
+      } else {
+        await client.$executeRaw`UPDATE "Question" SET "id" = "id" WHERE "id" IN (${Prisma.join(batch)})`;
+      }
+    }
+  }
+  const existing = (await Promise.all(chunks(ids, 200).map((batch) => client.contestPaperSlot.findMany({
+    where: { questionId: { in: batch } }, select: { questionId: true, paperKey: true, problemNumber: true },
+  })))).flat();
+  const planned = [...created, ...changed].flatMap((question) => question.paperSlots.map((slot) => ({
+    questionId: question.id, paperKey: slot.paperKey, problemNumber: slot.problemNumber,
+  })));
+  const key = (slot: { questionId: string; paperKey: string; problemNumber: number }) =>
+    JSON.stringify([slot.questionId, slot.paperKey, slot.problemNumber]);
+  const oldKeys = new Set(existing.map(key));
+  const newKeys = new Set(planned.map(key));
+  const paperKeys = [...new Set([
+    ...existing.filter((slot) => !newKeys.has(key(slot))),
+    ...planned.filter((slot) => !oldKeys.has(key(slot))),
+  ].map(({ paperKey }) => paperKey))].sort();
+  for (const batch of chunks(paperKeys, 200)) {
+    if (lock) {
+      if (process.env.DATABASE_URL?.startsWith("postgres")) {
+        await client.$queryRaw`SELECT "key" FROM "ContestPaper" WHERE "key" IN (${Prisma.join(batch)}) ORDER BY "key" FOR UPDATE`;
+      } else {
+        await client.$executeRaw`UPDATE "ContestPaper" SET "key" = "key" WHERE "key" IN (${Prisma.join(batch)})`;
+      }
+    }
+    const session = await client.contestSession.findFirst({
+      where: { paperKey: { in: batch } }, select: { paperKey: true },
+    });
+    if (session) {
+      throw new CatalogImportRefused(`Contest slots for ${session.paperKey} cannot change while the paper has saved sessions.`);
+    }
+  }
+}
+
+async function assertGradabilitySafe(client: Prisma.TransactionClient, changed: CatalogQuestion[]) {
+  const ids = changed.filter((question) => !question.isAutoGradable).map(({ id }) => id);
+  for (const batch of chunks(ids, 200)) {
+    const unsafe = await client.question.findFirst({
+      where: {
+        id: { in: batch }, revisionId: null, isAutoGradable: true,
+        attempts: { some: { isSelfAssessed: false, isCorrect: { not: null } } },
+      },
+      select: { id: true },
+    });
+    if (unsafe) throw new CatalogImportRefused("An imported question with graded attempts cannot become self-assessed without resolving its history.");
+  }
+}
+
 async function ensureTags(transaction: Prisma.TransactionClient, allTags: NormalizedTag[]) {
   const dimensions = new Map((await transaction.tagDimension.findMany()).map((item) => [item.key, item.id]));
   const existing = new Map((await transaction.tag.findMany({ include: { dimension: true } }))
@@ -182,7 +246,11 @@ export async function importCatalog(
     unchanged: questions.length - created.length - changed.length,
     deleted: removed.length,
   };
-  if (options.dryRun) return summary;
+  if (options.dryRun) {
+    await assertContestSlotsSafe(client, created.map(({ question }) => question), changed.map(({ question }) => question), false);
+    await assertGradabilitySafe(client, changed.map(({ question }) => question));
+    return summary;
+  }
 
   const latestRelease = await client.catalogRelease.findFirst({
     where: { scope },
@@ -205,6 +273,10 @@ export async function importCatalog(
   // previous catalog or the complete new one, never a partially applied import.
   await client.$transaction(async (transaction) => {
     const writes = [...created, ...changed];
+    await assertContestSlotsSafe(
+      transaction, created.map(({ question }) => question), changed.map(({ question }) => question), true, removed.map(({ id }) => id),
+    );
+    await assertGradabilitySafe(transaction, changed.map(({ question }) => question));
     const tagIds = await ensureTags(transaction, writes.flatMap(({ question }) => question.tags));
     const curatedLinks = new Set((await transaction.questionTag.findMany({
       where: { source: TAG_SOURCE.CURATED }, select: { questionId: true, tagId: true },
@@ -290,6 +362,32 @@ export async function importCatalog(
     for (const batch of chunks(changed, batchSize)) {
       const prepared = batch.map(rows);
       const ids = batch.map(({ question }) => question.id);
+      const previous = new Map((await transaction.question.findMany({
+        where: { id: { in: ids } },
+        select: {
+          id: true, revisionId: true, correctAnswer: true, isAutoGradable: true, subjectId: true,
+          tags: { where: { source: { not: TAG_SOURCE.CURATED } }, select: { tagId: true } },
+        },
+      })).map((question) => [question.id, question]));
+      const regrade = batch.filter(({ question }) => {
+        const old = previous.get(question.id);
+        return old && !old.revisionId && old.isAutoGradable && question.isAutoGradable
+          && old.correctAnswer !== question.correctAnswer;
+      });
+      const regradeIds = new Set(regrade.map(({ question }) => question.id));
+      const reconcileIds = prepared.filter((row) => {
+        const old = previous.get(row.question.id);
+        if (!old) return false;
+        const oldTags = new Set(old.tags.map(({ tagId }) => tagId));
+        const newTags = new Set(row.tags.map(({ tagId }) => tagId));
+        return regradeIds.has(row.question.id) || old.subjectId !== row.question.subjectId
+          || oldTags.size !== newTags.size || [...oldTags].some((id) => !newTags.has(id));
+      }).map((row) => row.question.id);
+      const affectedLearners = reconcileIds.length ? await transaction.practiceAttempt.findMany({
+        where: { questionId: { in: reconcileIds }, isCorrect: { not: null } },
+        distinct: ["learnerId"], select: { learnerId: true },
+      }) : [];
+      await lockLearners(transaction, affectedLearners.map(({ learnerId }) => learnerId));
       for (const row of prepared) {
         // Runtime quarantine is deliberately absent from this update. Content
         // and audited eligibility change first; the effective serving status is
@@ -334,6 +432,10 @@ export async function importCatalog(
         });
         for (const revision of revisions) await applyRevision(transaction, revision);
       }
+      for (const { question } of regrade) {
+        await regradeQuestionAttempts(transaction, question.id, question.correctAnswer ? JSON.parse(question.correctAnswer) as string[] : []);
+      }
+      if (affectedLearners.length) await reconcileLearnerHistory(transaction, affectedLearners.map(({ learnerId }) => learnerId));
 
       const idsByStatus = new Map<string, string[]>();
       for (const { question } of batch) {

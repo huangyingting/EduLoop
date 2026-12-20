@@ -8,7 +8,7 @@ import { levelForXp } from "./rewards";
 type Counter = { attempts: number; correct: number; earnedXp: number; lastAttemptAt: Date };
 type Client = Prisma.TransactionClient;
 
-async function lockLearners(client: Client, learnerIds: string[]) {
+export async function lockLearners(client: Client, learnerIds: string[]) {
   for (const learnerId of [...new Set(learnerIds)].sort()) {
     await client.$executeRaw`UPDATE "LearnerProfile" SET "id" = "id" WHERE "id" = ${learnerId}`;
   }

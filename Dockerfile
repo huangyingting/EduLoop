@@ -1,10 +1,10 @@
-FROM node:24.18.1-alpine@sha256:f70403e87646dc51b45295f4b8b70cdad0b63d2297c4c9899119b03f7af7a6b3 AS dependencies
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json .npmrc ./
 COPY scripts/verify-install-scripts.mjs ./scripts/
 RUN npm ci && npm run dependencies:activate
 
-FROM node:24.18.1-alpine@sha256:f70403e87646dc51b45295f4b8b70cdad0b63d2297c4c9899119b03f7af7a6b3 AS builder
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 # false leaves question images out of the image; the app then streams them
@@ -16,7 +16,7 @@ RUN DATABASE_URL=postgresql://build:build@localhost:5432/build npm run db:genera
     && DATABASE_URL=postgresql://build:build@localhost:5432/build npm run build \
     && if [ "$BUNDLE_QUESTION_ASSETS" = "false" ]; then rm -rf public/question-assets; fi
 
-FROM node:24.18.1-alpine@sha256:f70403e87646dc51b45295f4b8b70cdad0b63d2297c4c9899119b03f7af7a6b3 AS runner
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
